@@ -6,6 +6,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from modules.editorial_correction_memory import correction_context
+
 import agents.bob as bob_base
 from agents.bob import run_bob as base_run_bob
 
@@ -21,7 +23,7 @@ TRANSLATION_STYLE_GUARDRAILS_V94_14 = """
 GUARDRAIL LINGUISTICI OBBLIGATORI v94.14:
 - Scrivi come una news wrestling italiana reale: diretto, concreto, asciutto. Evita tono AI, formule enfatiche, chiusure speculative e frasi di riempimento.
 - Non tradurre mai i nomi ufficiali di titoli/cinture: World Heavyweight Championship, Intercontinental Championship, United States Championship, WWE Championship, WWE Women's Championship, Women's World Championship, NXT Championship, AEW World Championship, AEW World Tag Team Championship, TNA Knockouts Title, TNA Knockouts World Championship, AAA Mega Championship, Money in the Bank.
-- Non tradurre mai i nomi ufficiali di stipulazioni/match type: Last Man Standing Match, Last Woman Standing Match, WarGames Match, Royal Rumble Match, Hell in a Cell Match, Steel Cage Match, Ladder Match, Street Fight, No Disqualification Match, Triple Threat Match, Fatal 4-Way Match, 6-Man Tag Team Match, 8-Woman Tag Team Match, title match.
+- Non tradurre mai i nomi ufficiali di stipulazioni/match type: Last Man Standing Match, Last Woman Standing Match, WarGames Match, Royal Rumble Match, Hell in a Cell Match, Steel Cage Match, Ladder Match, Street Fight, No Disqualification Match, Triple Threat Match, Fatal 4-Way Match, 6-Man Tag Team Match, 8-Woman Tag Team Match. Il generico title match si traduce match titolato; conserva i nomi ufficiali.
 - Nel wrestling italiano, match resta match: mai partita, gara o gioco. Promo e' maschile: un promo. Chop e' femminile: le chop, delle chop.
 - Mantieni normalmente in inglese: promo, segment, storyline, push, turn, feud, stable, heel, face, main event, main eventer, tag team.
 - Le mosse riconoscibili restano in inglese, ma la frase deve essere italiana naturale: connected with a Spear -> ha colpito con una Spear / ha messo a segno una Spear; connected a flurry -> ha messo a segno una raffica; tide turned -> l'inerzia del match e' cambiata; well-connected backstage -> ben introdotto nel backstage / con agganci nel backstage.
@@ -38,10 +40,12 @@ _ORIGINAL_BUILD_TRANSLATION_PROMPT = bob_base.build_translation_prompt
 
 def build_translation_prompt_with_v94_14_guardrails(item: dict[str, Any], meta: dict[str, str], units: list[dict[str, str]]) -> str:
     prompt = _ORIGINAL_BUILD_TRANSLATION_PROMPT(item, meta, units)
+    context = correction_context(units)
+    guardrails = TRANSLATION_STYLE_GUARDRAILS_V94_14 + ("\n" + context if context else "")
     marker = "Forma richiesta:"
     if marker in prompt:
-        return prompt.replace(marker, f"{TRANSLATION_STYLE_GUARDRAILS_V94_14}\n\n{marker}", 1)
-    return f"{prompt.rstrip()}\n\n{TRANSLATION_STYLE_GUARDRAILS_V94_14}\n"
+        return prompt.replace(marker, f"{guardrails}\n\n{marker}", 1)
+    return f"{prompt.rstrip()}\n\n{guardrails}\n"
 
 
 bob_base.build_translation_prompt = build_translation_prompt_with_v94_14_guardrails
