@@ -888,6 +888,8 @@ def translate_report_blocks(source_title: str, blocks: List[Dict[str, str]], det
         if opening_context:
             response_format = '{"items":[{"i":0,"text":"..."}],"postshow":{"intro":{"text":"...","source_indexes":[0]},"card":[{"text":"...","status":"HELD","source_indexes":[0],"result_index":0,"preview_indexes":[]}]}}'
 
+        from modules.editorial_correction_memory import correction_context
+        ecm_context = correction_context(batch)
         prompt = f"""
 Sei un giornalista italiano esperto di wrestling.
 Non fare una traduzione letterale: devi trasformare il materiale in italiano giornalistico naturale, mantenendo fatti e citazioni.
@@ -913,7 +915,7 @@ REGOLE DI TRADUZIONE:
 - se una frase inglese e' idiomatica, rendila con una formulazione italiana naturale;
 - mantieni nomi propri, ring name, stable, show, eventi, sigle, date e numeri;
 - mantieni in inglese i nomi ufficiali di titoli e cinture, come Intercontinental Championship, World Heavyweight Championship, Women's Tag Team Championship, United States Championship, WWE Championship, NXT Championship, AEW World Championship;
-- mantieni in inglese i match type e le stipulazioni riconoscibili, come tag team match, triple threat match, fatal four-way match, Last Man Standing, WarGames, Hell in a Cell, ladder match, title match;
+- mantieni in inglese i match type e le stipulazioni riconoscibili, come tag team match, triple threat match, fatal four-way match, Last Man Standing, WarGames, Hell in a Cell, ladder match; il generico title match si traduce match titolato, senza alterare i nomi ufficiali;
 - mantieni le mosse riconoscibili in inglese, ma costruisci la frase in italiano naturale;
 - release/released/roster cuts non e' rilascio: usa licenziamento, licenziato/licenziata, addio o uscita secondo contesto;
 - retirement non e' pensione: usa ritiro o ritirarsi;
@@ -940,6 +942,7 @@ STILE DA EVITARE:
 - non usare virgolette inutili attorno ai nomi degli show;
 - preferisci "puntata di Raw" o "Raw" a formule rigide come "WWE Raw" quando il contesto e' chiaro.
 
+{ecm_context}
 {opening_context}
 
 Rispondi solo con JSON valido in una riga, con TUTTE le chiavi richieste:
