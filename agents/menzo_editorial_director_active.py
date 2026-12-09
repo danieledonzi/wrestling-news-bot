@@ -286,7 +286,10 @@ def _prompt(snapshot: Mapping[str, Any]) -> str:
               f"<ACTIVE_POLICY>\n{policy}\n</ACTIVE_POLICY>\nReturn only JSON with candidates. Classify each supplied unclassified candidate once. "
               "Candidate order expresses preference within class. INPUT=" +
               json.dumps(provider_data, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
-    return prompt
+    from modules.editorial_knowledge import select_context, attach_context
+    blocks = [{"text": json.dumps(row, ensure_ascii=False)} for row in provider_data.get("candidates", [])]
+    context = select_context("menzo_primary", blocks)
+    return attach_context((context.text + "\n\n" if context.text else "") + prompt, context, already_inserted=True)
 
 
 def _normalize_grounding_text(value: str) -> str:
@@ -974,6 +977,8 @@ def _run_once(snapshot, call, prompt, schema, phase, policy_path, validate, *, c
     started = time.monotonic(); response = None; raw = None
     output = None; telemetry = []; failure_kind = 'validation'
     try:
+        from modules.editorial_knowledge import record_dispatch
+        record_dispatch(prompt, request=request, attempt=attempt)
         response = call(prompt, schema, shadow.PROVIDER_TIMEOUT_SECONDS)
     except Exception as exc:
         failures = [{'family': 'provider_failure', 'detail': type(exc).__name__}]

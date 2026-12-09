@@ -763,6 +763,9 @@ def generate_json(prompt: str, chain_name: str = "unknown", cooldown_models: Opt
             # Preserve JSON provider mode for the postshow card; body-only Lite
             # calls retain their existing request mode for compatibility.
             generation_options = {"config": {"response_mime_type": "application/json"}} if response_validator and validation_scope == "postshow" else {}
+            from modules.editorial_knowledge import record_dispatch
+            record_dispatch(prompt, request=operational_request, attempt=canonical_attempt,
+                            report_key=str(context.get("report_key") or ""))
             res = client.models.generate_content(model=model, contents=prompt, **generation_options)
             data = None
             parse_error = None
@@ -888,8 +891,9 @@ def translate_report_blocks(source_title: str, blocks: List[Dict[str, str]], det
         if opening_context:
             response_format = '{"items":[{"i":0,"text":"..."}],"postshow":{"intro":{"text":"...","source_indexes":[0]},"card":[{"text":"...","status":"HELD","source_indexes":[0],"result_index":0,"preview_indexes":[]}]}}'
 
-        from modules.editorial_correction_memory import correction_context
-        ecm_context = correction_context(batch)
+        from modules.editorial_knowledge import select_context, attach_context
+        selected_context = select_context("bob_report", batch)
+        ecm_context = selected_context.text
         prompt = f"""
 Sei un giornalista italiano esperto di wrestling.
 Non fare una traduzione letterale: devi trasformare il materiale in italiano giornalistico naturale, mantenendo fatti e citazioni.
@@ -969,6 +973,7 @@ BLOCCHI JSON:
 
         # Expensive reasoning only where the final result card needs it.
         model_chain = report_postshow_model_chain() if opening_context else report_body_model_chain()
+        prompt = attach_context(prompt, selected_context, already_inserted=True)
         data, model = generate_json(
             prompt, chain_name="report_blocks_legacy_prompt",
             cooldown_models=cooldown_models,
