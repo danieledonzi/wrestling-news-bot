@@ -1,0 +1,162 @@
+{
+  "authority_commit": "2b7caba9261e7ec9b6ec0fe9d590df70ed7cc117",
+  "budgets_utf8_bytes": {
+    "alfred_quote": 384,
+    "bob_news": 768,
+    "bob_report": 768,
+    "menzo_primary": 384
+  },
+  "entries": [
+    {
+      "consumers": [
+        "bob_news",
+        "bob_report"
+      ],
+      "counterexample_refs": [
+        "NEG-B01"
+      ],
+      "ecm_overlap_ids": [
+        "ECM-04"
+      ],
+      "evidence_refs": [
+        "DIFF-1a6b57b0a1dd03bd5ba59e63",
+        "DIFF-beb0830f2e7ba6ba0bdc27bd",
+        "DIFF-3ba956579ac310b27cf61e11",
+        "DIFF-b6222f6617125cc40dd6c643"
+      ],
+      "exceptions": [
+        "What is clear does not cancel an embedded appears to; distinguish no evidence from evidence of absence."
+      ],
+      "guidance": "Preserva negazioni, attribuzione e grado di certezza: potrebbe, secondo fonti e non confermato non sono conferme.",
+      "lesson_id": "EKB-B-0001",
+      "revision": 1,
+      "risk": "Unconditional string substitutions or automatic promotion would create false positives.",
+      "source_record_sha256": "01463fa5da656d8a477577a8f601bcc1c83616fd62d1b5340ec1b53ea99305cf",
+      "trigger": "\\b(apparently|reportedly|might|could|appears|not confirmed)\\b",
+      "validation_status": "validated_offline"
+    },
+    {
+      "consumers": [
+        "bob_news",
+        "bob_report"
+      ],
+      "counterexample_refs": [
+        "NEG-B03"
+      ],
+      "ecm_overlap_ids": [],
+      "evidence_refs": [
+        "DIFF-3c5a7e2a8f179e35993e3728",
+        "DIFF-041ae226cd9c109c299295d0",
+        "DIFF-a8fe08fbd054514defb7161d",
+        "DIFF-7b29d935322adfa165159184"
+      ],
+      "exceptions": [
+        "Do not invent a named actor if the source genuinely leaves the referent uncertain."
+      ],
+      "guidance": "Preserva attore, oggetto e destinatario: una frase naturale non deve spostare il bersaglio o il referente della fonte.",
+      "lesson_id": "EKB-B-0003",
+      "revision": 1,
+      "risk": "Unconditional string substitutions or automatic promotion would create false positives.",
+      "source_record_sha256": "4cfc218bc1a4757a44f6f74531a12093a0009b396f9747398e0bd84287aac015",
+      "trigger": "\\b(he|she|his|her|they|their|him|them)\\b",
+      "validation_status": "validated_offline"
+    },
+    {
+      "consumers": [
+        "bob_news",
+        "bob_report"
+      ],
+      "counterexample_refs": [
+        "NEG-B07"
+      ],
+      "ecm_overlap_ids": [],
+      "evidence_refs": [
+        "DIFF-cbae9424303f9c4b28c98456",
+        "DIFF-aa5ed25a69f407031608cb2a"
+      ],
+      "exceptions": [
+        "Venue booking is a prenotazione; a wrestling booking is an ingaggio. Football partita remains legitimate."
+      ],
+      "guidance": "Disambigua nel contesto: intervista rilasciata, clean finish e pensione di un lavoratore non sono licenziamento, idoneità medica e ritiro sul ring; uscita volontaria non implica licenziamento.",
+      "lesson_id": "EKB-B-0007",
+      "revision": 1,
+      "risk": "Unconditional string substitutions or automatic promotion would create false positives.",
+      "source_record_sha256": "e5bca6833ed000a37a6ff1f4371f8390d313c55cc24220370c3bef03f6aabcd8",
+      "trigger": "\\b(released?|cleared|retire(?:ment|d)?)\\b",
+      "validation_status": "validated_offline"
+    },
+    {
+      "consumers": [
+        "menzo_primary"
+      ],
+      "counterexample_refs": [
+        "NEG-M03"
+      ],
+      "ecm_overlap_ids": [],
+      "evidence_refs": [
+        "PVER-b5e420221dd02fbb8f93cbe3",
+        "PVER-902778311a42e63bf7789564"
+      ],
+      "exceptions": [
+        "Two equivalent focused articles are not exempt merely because one contains multiple facts."
+      ],
+      "guidance": "Report/roundup e news dedicata restano autonomi: valuta il fatto centrale della candidata senza assumere duplicazione dalla sola copertura dello show.",
+      "lesson_id": "EKB-M-0003",
+      "revision": 1,
+      "risk": "Unconditional string substitutions or automatic promotion would create false positives.",
+      "source_record_sha256": "81929a56d66eafac631d6f9d0e26256edd8f5ba7858e08dfcae9fdebe529e2d4",
+      "trigger": "\\b(report|recap|results|card|roundup|risultati)\\b",
+      "validation_status": "validated_offline"
+    },
+    {
+      "consumers": [
+        "alfred_quote"
+      ],
+      "counterexample_refs": [
+        "NEG-A03"
+      ],
+      "ecm_overlap_ids": [],
+      "evidence_refs": [
+        "repository:docs/ALFRED_QUOTE_BOUNDARIES_2026_10_26.md",
+        "repository:tests/fixtures/alfred_vic_joseph_quotes_20261026.json",
+        "AQV-f28f0f314a681b7d5a4351b7",
+        "AQV-29ed278e82aab4eea13d6a93",
+        "AQV-ef89f8abe78411fb4e148ad9",
+        "AQV-22c0a34dbb528126668bbff5",
+        "AQV-761bbd49dd97375b02b0c36d",
+        "AQV-69fb28448ec764aa38b030d7",
+        "AQV-5dac90e4d18809e9e58f34c0",
+        "AQV-ae5a4402e1a5defe7c9be2cd",
+        "AQV-ad8018fb701b7d2f120ccc41",
+        "AQV-12617bdc98b0d5a9effecce9",
+        "AQV-3674c10fcb69a9dd8c2b4995",
+        "AQV-1c4b095226a5474e0c528361",
+        "AQV-c2a49b690e27df19b9c4e9f6",
+        "AQV-4a57c03164394dbab761b35f",
+        "AQV-37f4f5642ad8b2ad1be466cd",
+        "AQV-2c8d50d71ba5381fb4190701",
+        "AQV-33155ca322aa2bddb7a230ad",
+        "AQV-420cfb573af80ed0f023c05a",
+        "AQV-b68da149e50263f893eb684f",
+        "AQV-ee7a1b654441b7c6c820cfde",
+        "AQV-e5392a8c5d931a95ee85810e",
+        "AQV-93e83536860638787e853ebf",
+        "AQV-eb7e0e92e596373171d46d7f"
+      ],
+      "exceptions": [
+        "True English narrative remains subject to checks; a nickname does not authorize an entire English sentence."
+      ],
+      "guidance": "Gli apostrofi italiani non delimitano automaticamente citazioni. Distingui nomi e titoli propri da prosa inglese ordinaria: il branding non assolve una frase non tradotta.",
+      "lesson_id": "EKB-A-0003",
+      "revision": 1,
+      "risk": "Unconditional string substitutions or automatic promotion would create false positives.",
+      "source_record_sha256": "5e0595a8ed6a059f9eb0833833f3c94f9d3a0c3a065ae489227923b952c18629",
+      "trigger": null,
+      "validation_status": "validated_offline"
+    }
+  ],
+  "release_id": "ekb5-1",
+  "schema_version": "owtv_ekb_prompt_release_v1",
+  "source_catalog_sha256": "16a36189035b9cf14f5c0c1fa565871e7fa07b475a58bf59e3d3b0a4fe2db4b8",
+  "state": "validated_candidate_requires_release_approval"
+}

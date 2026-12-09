@@ -830,6 +830,16 @@
         "Menzo"
       ],
       "description": "Versioned source-card/pair coverage accounting; not semantic or publication authority."
+    },
+    {
+      "name": "knowledge_prompt_dispatch",
+      "stage": "model",
+      "agents": [
+        "Bob",
+        "Menzo",
+        "Alfred"
+      ],
+      "description": "EKB/ECM context attached to an existing provider attempt. Versioned result records selected IDs, exact prompt/context hashes and UTF-8 bytes; not evidence of provider receipt, quality or monetary cost."
     }
   ],
   "identities": {

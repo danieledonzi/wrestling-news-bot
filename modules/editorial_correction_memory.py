@@ -21,13 +21,20 @@ EXAMPLES = (
     Example("ECM-01", 14632, r"\bwrestling bookings\b", "wrestling bookings: ingaggi, non prenotazioni."),
 )
 
-def correction_context(blocks):
+def correction_context_with_ids(blocks):
     """Match only source text; inject fixed examples, never source content."""
     source = "\n".join(str(b.get("text", "")) for b in blocks if isinstance(b, dict))
     lines = ["Esempi ECM contestuali (non sostituzioni universali):"]
+    selected = []
     for example in EXAMPLES:
         if re.search(example.trigger, source, re.I):
             candidate = "\n".join(lines + [example.guidance])
             if len(candidate.encode("utf-8")) <= MAX_BYTES:
                 lines.append(example.guidance)
-    return "\n".join(lines) if len(lines) > 1 else ""
+                selected.append(example.id)
+    return ("\n".join(lines) if len(lines) > 1 else ""), tuple(selected)
+
+
+def correction_context(blocks):
+    """Compatibility API: same six examples and 300-byte selection."""
+    return correction_context_with_ids(blocks)[0]

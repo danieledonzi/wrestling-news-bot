@@ -979,6 +979,8 @@ def call_gemini(prompt: str, *, ledger_context: dict[str, Any] | None = None, mo
             attempt = request.start(model, fallback=attempt_index > 0)
             started = time.monotonic()
             try:
+                from modules.editorial_knowledge import record_dispatch
+                record_dispatch(prompt, request=request, attempt=attempt, item=ledger_context)
                 response = client.models.generate_content(model=model, contents=prompt)
                 text = getattr(response, "text", "") or ""
                 record_gemini_attempt(response=response, agent="Bob", phase="translate_article", model_requested=model, status="called", reason="generate_translate_article", result="text" if text.strip() else "empty_response", operation_id=operation_id, attempt_index=attempt_index, retry=False, fallback=attempt_index > 0, **(ledger_context or {}))

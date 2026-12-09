@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from modules.editorial_correction_memory import correction_context
+from modules.editorial_knowledge import select_context, attach_context
 
 import agents.bob as bob_base
 from agents.bob import run_bob as base_run_bob
@@ -40,12 +40,13 @@ _ORIGINAL_BUILD_TRANSLATION_PROMPT = bob_base.build_translation_prompt
 
 def build_translation_prompt_with_v94_14_guardrails(item: dict[str, Any], meta: dict[str, str], units: list[dict[str, str]]) -> str:
     prompt = _ORIGINAL_BUILD_TRANSLATION_PROMPT(item, meta, units)
-    context = correction_context(units)
+    selected = select_context("bob_news", units)
+    context = selected.text
     guardrails = TRANSLATION_STYLE_GUARDRAILS_V94_14 + ("\n" + context if context else "")
     marker = "Forma richiesta:"
     if marker in prompt:
-        return prompt.replace(marker, f"{guardrails}\n\n{marker}", 1)
-    return f"{prompt.rstrip()}\n\n{guardrails}\n"
+        return attach_context(prompt.replace(marker, f"{guardrails}\n\n{marker}", 1), selected, already_inserted=True)
+    return attach_context(f"{prompt.rstrip()}\n\n{guardrails}\n", selected, already_inserted=True)
 
 
 bob_base.build_translation_prompt = build_translation_prompt_with_v94_14_guardrails

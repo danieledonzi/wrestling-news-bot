@@ -169,7 +169,7 @@ def update_quote_history(history: dict[str, Any], decision: dict[str, Any], *, e
 def build_quote_resolver_prompt(expression: str, article_context: dict[str, Any] | None) -> str:
     ctx = article_context or {}
     context = clean_text(str(ctx.get("context") or ctx.get("body_html") or ""))[:700]
-    return f"""You are checking a possible untranslated English expression in an Italian professional wrestling news article.
+    prompt = f"""You are checking a possible untranslated English expression in an Italian professional wrestling news article.
 
 Expression:
 "{expression}"
@@ -186,6 +186,9 @@ In professional wrestling context, is this expression either already-translated 
 Answer only strict JSON:
 {{"allow": true, "kind": "translated_italian_prose|nickname_or_catchphrase|ring_name|stable_name|move_name|event_name|title_or_branding|ordinary_untranslated_sentence|uncertain", "canonical": "lowercase canonical expression", "variants": ["variant 1", "variant 2"], "reason": "short reason"}}"""
 
+    from modules.editorial_knowledge import select_context, attach_context
+    return attach_context(prompt, select_context("alfred_quote", [{"text": expression}]))
+
 
 def call_quote_resolver_gemini(prompt: str, *, article_context: dict[str, Any] | None = None, expression: str = "", canonical: str = "") -> tuple[dict[str, Any] | None, str, str]:
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
@@ -199,6 +202,8 @@ def call_quote_resolver_gemini(prompt: str, *, article_context: dict[str, Any] |
         operation_id = make_operation_id("Alfred", "quote_resolver", canonical or expression)
         for attempt_index, model in enumerate(ALFRED_QUOTE_RESOLVER_MODEL_CHAIN):
             try:
+                from modules.editorial_knowledge import record_dispatch
+                record_dispatch(prompt, item=article_context, legacy_operation_id=operation_id, legacy_attempt_index=attempt_index)
                 response = client.models.generate_content(model=model, contents=prompt)
                 text = (getattr(response, "text", "") or "").strip()
                 data = None
