@@ -35,6 +35,8 @@ class Context:
     release_id: str | None = None
     skipped_budget: tuple[str, ...] = ()
     approval_ref: str | None = None
+    governance_sha256: str | None = None
+    revoked_ids: tuple[str, ...] = ()
 
 
 class PreparedPrompt(str):
@@ -91,25 +93,31 @@ def select_context(consumer: str, blocks: list[dict[str, Any]]) -> Context:
         return Context(legacy, consumer, 'disabled', 'feature_disabled', ecm_ids=legacy_ids)
     try:
         release = _release()
+        controls = None; control_hash = None
+        if os.getenv('OWTV_EKB_CONTROL_ENABLED','').lower() in {'1','true','yes'}:
+            from modules.editorial_knowledge_store import runtime_controls
+            controls, control_hash = runtime_controls(RELEASE_SHA256)
         source = '\n'.join(str(b.get('text', '')) for b in blocks if isinstance(b, dict))
         # The source controls selection only; injected guidance always comes from
         # the pinned release. No source material is copied into guidance.
         lines = [legacy] if legacy else []
-        selected = []; skipped = []
+        selected = []; skipped = []; revoked = []
         for entry in release['entries']:
             if consumer not in entry['consumers']:
                 continue
             if entry['trigger'] is not None and not re.search(entry['trigger'], source, re.I):
                 continue
+            if controls and any(key in controls['revoked'] for key in [RELEASE_SHA256+':*', RELEASE_SHA256+':'+entry['lesson_id']+'@'+str(entry['revision'])]):
+                revoked.append(entry['lesson_id']); continue
             if set(entry['ecm_overlap_ids']) & set(legacy_ids):
                 continue
             trial = lines + ([HEADER] if not selected else []) + [entry['guidance']]
             if len('\n'.join(trial).encode('utf-8')) > BUDGETS[consumer]:
                 skipped.append(entry['lesson_id']); continue
             lines = trial; selected.append(entry['lesson_id'])
-        return Context('\n'.join(lines), consumer, 'selected' if selected else 'no_match', 'bounded_selection',
+        return Context('\n'.join(lines), consumer, 'selected' if selected else ('revoked' if revoked else 'no_match'), 'bounded_selection',
                        tuple(selected), legacy_ids, RELEASE_SHA256, release['release_id'], tuple(skipped),
-                       os.environ['OWTV_EKB_APPROVAL_REF'].strip())
+                       os.environ['OWTV_EKB_APPROVAL_REF'].strip(), control_hash, tuple(revoked))
     except Exception as exc:
         # No fallback source, no invented zero and no new provider invocation.
         reason = str(exc) if isinstance(exc, ValueError) and str(exc) in {
@@ -144,6 +152,7 @@ def record_dispatch(prompt: str, *, request: Any = None, attempt: Any = None, lo
         payload = {'schema_version': 'owtv_ekb_dispatch_v1', 'consumer': context.consumer,
                    'selection_status': context.status, 'reason': context.reason,
                    'release_id': context.release_id, 'release_sha256': context.release_hash,
+                   'governance_sha256': context.governance_sha256, 'revoked_ids': list(context.revoked_ids),
                    'approval_ref': context.approval_ref, 'lesson_ids': list(context.lesson_ids),
                    'ecm_ids': list(context.ecm_ids), 'context_utf8_bytes': len(context.text.encode('utf-8')),
                    'context_sha256': hashlib.sha256(context.text.encode('utf-8')).hexdigest(),

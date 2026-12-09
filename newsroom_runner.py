@@ -628,6 +628,16 @@ def main() -> int:
         return _run_newsroom()
     finally:
         REPORT_PUBLICATION_PLANNED.reset(token)
+        try:
+            from modules.editorial_knowledge_ingest import ingest_safe
+            result = ingest_safe()
+            if result.get("status") != "disabled":
+                print("[EKB-6] " + json.dumps(result, ensure_ascii=False), flush=True)
+        except Exception as exc:
+            try:
+                print("[EKB-6] unavailable: " + type(exc).__name__, flush=True)
+            except Exception:
+                pass
 
 
 
