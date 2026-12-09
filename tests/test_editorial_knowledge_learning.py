@@ -302,3 +302,28 @@ def test_taxonomy_hints_do_not_validate_lessons_or_accept_authority_fields(tmp_p
     with Store(output).locked() as store:
         with pytest.raises(ValueError,match='unknown_proposal_fields'):
             life.propose(store,proposal(store.state['observations'],runtime_authority=True))
+
+
+@pytest.mark.parametrize('edit,field,role',[
+    ({'old':'old object','new':'new object','owner_instruction':'explicit historical instruction'},'content','reported_replacement'),
+    ({'field':'title','before':'old title','after_expected':'new title'},'title','intended')])
+def test_root_owner_and_title_edits_are_candidates_not_auto_validated(edit,field,role):
+    rows,bad=ingest.normalize({'post_id':17,**edit},'17.audit.json')
+    assert len(rows)==1 and rows[0]['kind']=='correction' and not bad
+    assert rows[0]['pointer']=='' and rows[0]['identity']['field']==field
+    assert rows[0]['detail']['after_field_role']==role and rows[0]['semantic_validation']=='unreviewed'
+
+
+def test_withdrawal_and_verified_empty_review_do_not_infer_agent_error():
+    rows,bad=ingest.normalize({'post_id':2,'anchor_id':1,'authenticated_status_draft':True,'verified':True},'2.retraction.audit.json')
+    assert rows[0]['kind']=='withdrawal_feedback' and rows[0]['detail']['no_duplicate_or_false_negative_inferred'] and not bad
+    rows,bad=ingest.normalize({'post_id':3,'corrections':[],'verification_passed':True,'title_reviewed':True},'3.audit.json')
+    assert rows[0]['kind']=='review_screening' and rows[0]['detail']['no_true_negative_inferred'] and not bad
+
+
+def test_adapter_version_change_reconsiders_same_hash_without_duplicate_observations(tmp_path,monkeypatch):
+    source,output=bootstrap(tmp_path)
+    monkeypatch.setattr(ingest,'ADAPTER_VERSION','fixture-v2')
+    result=ingest.ingest(source,output)
+    assert result['files_processed']==1 and result['new_observations']==0
+    assert ingest.ingest(source,output)['files_processed']==0

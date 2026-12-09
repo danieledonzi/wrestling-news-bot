@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 from modules.editorial_knowledge_store import Store, digest, store_path
 
+ADAPTER_VERSION = 'ekb-review-adapter-v1'
 MAX_FILE = 8 * 1024 * 1024
 MAX_FILES = 10000
 MAX_BATCH = 128
@@ -41,20 +42,22 @@ def normalize(data, path):
     rootpost = post_id(data.get('post_id'))
     claims = {k: data[k] for k in ['status', 'outcome', 'save_status', 'verification_status',
               'verified_exact_content', 'after_actual_sha256', 'after_expected_sha256',
-              'before_sha256', 'content_sha256', 'source_identity_verified'] if k in data}
+              'before_sha256', 'content_sha256', 'source_identity_verified', 'save_succeeded', 'verification_passed',
+              'authenticated_status_draft', 'public_absence_verified', 'authenticated_verified', 'public_verified', 'verified'] if k in data}
     def add(kind, identity, detail, pointer):
         result.append({'observation_id': 'EKB-O-' + digest(identity), 'kind': kind, 'identity': identity,
                        'detail': detail, 'pointer': pointer, 'feedback_claims': claims,
                        'semantic_validation': 'unreviewed', 'runtime_authority': False})
-    for key in ['corrections', 'changes', 'edits']:
-        values = data.get(key, [])
+    root_change = scalar(data,['before','old','from','original']) is not None and scalar(data,['after','new','to','replacement','corrected','after_expected']) is not None
+    for key in ['corrections', 'changes', 'edits'] + ([''] if root_change else []):
+        values = [data] if key == '' else data.get(key, [])
         if not isinstance(values, list): rejected.append({'pointer': '/' + key, 'reason': 'non_list_changes'}); continue
         for i, change in enumerate(values):
-            ptr = '/' + key + '/' + str(i)
+            ptr = '/' + key + '/' + str(i) if key else ''
             if isinstance(change, list) and len(change) >= 3 and change[0] in {'content','title','excerpt','body','body_html'}:
                 change = {'field': change[0], 'before': change[1], 'after': change[2]}
             if not isinstance(change, dict): rejected.append({'pointer': ptr, 'reason': 'non_object_change'}); continue
-            old = scalar(change, ['before','old','from','original']); new = scalar(change, ['after','new','to','replacement','corrected'])
+            old = scalar(change, ['before','old','from','original']); new = scalar(change, ['after','new','to','replacement','corrected','after_expected'])
             ident = post_id(change.get('post_id')) or rootpost
             field = change.get('field') or ('title' if '.title.' in path else 'content')
             if field in {'body','body_html'}: field = 'content'
@@ -65,6 +68,7 @@ def normalize(data, path):
             excerpt = scalar(change, ['source_excerpt','source_passage','source_quote','source','evidence'])
             add('correction', identity, {'category_hint': change.get('category'), 'reason': str(change.get('reason') or '')[:1000],
                 'source_excerpt': excerpt[:1000] if excerpt else None, 'excerpt_truncated': bool(excerpt and len(excerpt)>1000),
+                'after_field_role': 'intended' if 'after_expected' in change and not any(k in change for k in ['after','new','to','replacement','corrected']) else 'reported_replacement',
                 'source_url': change.get('source_url') or data.get('source_url'),
                 'lesson_candidate_hints': candidate_hints(str(change.get('category') or ''))}, ptr)
     pair_rows = []
@@ -98,9 +102,14 @@ def normalize(data, path):
             if isinstance(row,dict) and rootpost:
                 add('review_case',{'post_id':rootpost,'case':row}, {'claimed_status':row.get('status')},'/cases/'+str(i))
             else: rejected.append({'pointer':'/cases/'+str(i),'reason':'uninterpretable_case'})
-    if not result and rootpost and any(k in data for k in ['status','outcome','decision']):
+    if not result and rootpost and post_id(data.get('anchor_id')) and 'authenticated_status_draft' in data:
+        add('withdrawal_feedback',{'post_id':rootpost,'anchor_post_id':post_id(data['anchor_id']),
+            'authenticated_status_draft':data['authenticated_status_draft']},
+            {'no_duplicate_or_false_negative_inferred':True},'')
+    if not result and rootpost and any(k in data for k in ['status','outcome','decision','title_reviewed','verification_passed','verified']):
         add('review_screening', {'post_id':rootpost,'outcome':data.get('outcome') or data.get('status') or data.get('decision'),
-            'content_sha256':data.get('content_sha256'),'title_sha256':data.get('title_sha256')},
+            'content_sha256':data.get('content_sha256'),'title_sha256':data.get('title_sha256'),
+            'original_hashes':data.get('original_hashes'),'result_hashes':data.get('result_hashes')},
             {'reason':str(data.get('reason') or '')[:2000], 'no_true_negative_inferred':True},'')
     if not result and not rejected: rejected.append({'pointer':'','reason':'unsupported_schema'})
     if len(result)>1000: raise ValueError('observation_limit')
@@ -132,9 +141,9 @@ def ingest(source_root, output_root, *, max_files=MAX_BATCH):
             except Exception as exc:
                 unstable.append({'path':relative,'reason':str(exc) if isinstance(exc,ValueError) else type(exc).__name__});continue
             previous=store.state['sources'].get(relative)
-            if previous and previous['sha256']==sha: continue
+            if previous and previous['sha256']==sha and previous.get('adapter_version')==ADAPTER_VERSION: continue
             if changed>=max_files: remaining+=1;continue
-            ref={'path':relative,'source_root':str(source.resolve()),'sha256':sha,'size_bytes':len(raw)}
+            ref={'path':relative,'source_root':str(source.resolve()),'sha256':sha,'size_bytes':len(raw),'adapter_version':ADAPTER_VERSION}
             try:
                 data=json.loads(raw);observations,rejected=normalize(data,relative)
                 kind='source_ingested' if observations else 'source_rejected'
