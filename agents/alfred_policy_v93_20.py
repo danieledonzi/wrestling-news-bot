@@ -204,7 +204,7 @@ def call_quote_resolver_gemini(prompt: str, *, article_context: dict[str, Any] |
             try:
                 from modules.editorial_knowledge import record_dispatch
                 record_dispatch(prompt, item=article_context, legacy_operation_id=operation_id, legacy_attempt_index=attempt_index)
-                response = client.models.generate_content(model=model, contents=prompt)
+                response = client.models.generate_content(model=model, contents=str(prompt))
                 text = (getattr(response, "text", "") or "").strip()
                 data = None
                 parse_error = None

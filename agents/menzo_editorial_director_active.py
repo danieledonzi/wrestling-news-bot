@@ -979,7 +979,7 @@ def _run_once(snapshot, call, prompt, schema, phase, policy_path, validate, *, c
     try:
         from modules.editorial_knowledge import record_dispatch
         record_dispatch(prompt, request=request, attempt=attempt)
-        response = call(prompt, schema, shadow.PROVIDER_TIMEOUT_SECONDS)
+        response = call(str(prompt), schema, shadow.PROVIDER_TIMEOUT_SECONDS)
     except Exception as exc:
         failures = [{'family': 'provider_failure', 'detail': type(exc).__name__}]
         failure_kind = 'upstream'

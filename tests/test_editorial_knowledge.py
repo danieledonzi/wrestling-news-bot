@@ -144,7 +144,8 @@ def test_bob_fallback_same_number_calls_and_dispatch_per_attempt(approved, monke
     dispatch=[x for x in events if x[0][0]=='knowledge_prompt_dispatch']
     assert len(dispatch)==2 and len({x[1]['attempt_id'] for x in dispatch})==2
     assert len({x[1]['logical_request_id'] for x in dispatch})==1
-    assert all(x['contents'] is prompt for x in calls)
+    assert all(type(x['contents']) is str and x['contents'] == prompt for x in calls)
+    for x in calls: assert_provider_serialization(x['contents'])
 
 
 def test_budget_exhaustion_skips_whole_entry_and_preserves_ecm(approved, monkeypatch, tmp_path):
@@ -178,6 +179,8 @@ def test_menzo_input_json_and_recovery_boundaries(approved, monkeypatch):
     monkeypatch.setattr(active,'record_gemini_attempt',lambda **kw:None)
     result=active._run_once(snapshot,lambda *a:calls.append(a) or {},prompt,{},'editorial_director_active',active.POLICY_PATH,lambda r:({},[],[]))
     assert result['attempts']==1 and len(calls)==1
+    assert type(calls[0][0]) is str and calls[0][0] == prompt
+    assert_provider_serialization(calls[0][0])
     assert len([e for e in events if e[0][0]=='knowledge_prompt_dispatch'])==1
     assert active.active_provider_input(snapshot)==before
 
@@ -194,6 +197,8 @@ def test_alfred_existing_attempt_only_and_no_new_history(approved, monkeypatch):
     p=alfred.build_quote_resolver_prompt('He said it was official',{})
     data,_,status=alfred.call_quote_resolver_gemini(p,article_context={'title':'no canonical source URL'},expression='He said it was official',canonical='fixture')
     assert status=='called' and data['allow'] is False and len(calls)==1
+    assert type(calls[0]['contents']) is str and calls[0]['contents'] == p
+    assert_provider_serialization(calls[0]['contents'])
     dispatch=[x for x in events if x[0][0]=='knowledge_prompt_dispatch'];assert len(dispatch)==1
     assert dispatch[0][1]['logical_request_id'] is None and dispatch[0][1]['attempt_id'] is None
     assert json.loads(dispatch[0][1]['result'])['legacy_attempt_index']==0
@@ -217,8 +222,20 @@ def test_report_batches_keep_structure_and_dispatch_links(approved,monkeypatch):
     blocks=[{'type':'paragraph','text':'He was cleared before the event.'} for _ in range(2)]
     result=report.translate_report_blocks('Source',blocks,'Fixed title')
     assert len(result)==2 and len(calls)==1
-    prompt=calls[0]['contents'];assert isinstance(prompt,ekb.PreparedPrompt)
-    assert 'EKB-B-0007' in prompt.knowledge_context.lesson_ids
+    prompt=calls[0]['contents'];assert type(prompt) is str
+    assert_provider_serialization(prompt)
     dispatch=[e for e in events if e[0][0]=='knowledge_prompt_dispatch'];assert len(dispatch)==1
+    assert 'EKB-B-0007' in json.loads(dispatch[0][1]['result'])['lesson_ids']
     assert dispatch[0][1]['report_key']=='Fixed title'
     assert dispatch[0][1]['logical_request_id'] and dispatch[0][1]['attempt_id']
+
+
+def assert_provider_serialization(prompt):
+    from google.genai import types
+    assert type(prompt) is str and prompt.strip()
+    params = types._GenerateContentParameters(model='fixture', contents=prompt)
+    assert params.model_dump(exclude_none=True)['contents'] == prompt
+
+def test_prepared_prompt_provider_boundary_regression():
+    prompt = ekb.PreparedPrompt('offline fixture', None)
+    assert_provider_serialization(str(prompt))
