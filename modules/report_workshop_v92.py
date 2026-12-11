@@ -766,7 +766,7 @@ def generate_json(prompt: str, chain_name: str = "unknown", cooldown_models: Opt
             from modules.editorial_knowledge import record_dispatch
             record_dispatch(prompt, request=operational_request, attempt=canonical_attempt,
                             report_key=str(context.get("report_key") or ""))
-            res = client.models.generate_content(model=model, contents=prompt, **generation_options)
+            res = client.models.generate_content(model=model, contents=str(prompt), **generation_options)
             data = None
             parse_error = None
             failure_reason = "invalid_json"
