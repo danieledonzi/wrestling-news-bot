@@ -25,8 +25,11 @@ SCHEDULE_RUNTIME_DIR = ROOT / "state" / "newsroom" / "special_events_schedule_ru
 TRUSTED_PROMOTIONS = {"WWE", "AEW", "TNA", "ROH", "AAA"}
 CANONICAL_REPORT_SOURCE = "ringsidenews"
 FALLBACK_REPORT_SOURCE = "wrestleview"
+TERTIARY_REPORT_SOURCE = "wrestlinginc"
+FALLBACK_REPORT_SOURCES = {FALLBACK_REPORT_SOURCE, TERTIARY_REPORT_SOURCE}
 REPORT_FALLBACK_AFTER_LOCAL = "08:30"
-REPORT_SOURCE_POLICY = "ringside_until_0830_wrestleview_v1"
+REPORT_SOURCE_POLICY = "ringside_until_0830_wrestleview_wrestlinginc_v2"
+LEGACY_REPORT_SOURCE_POLICY = "ringside_until_0830_wrestleview_v1"
 REFRESH_INTERVAL = timedelta(hours=20)
 REFRESH_TIMEOUT_SECONDS = 75
 ARTIFACT_CLOCK_SKEW = timedelta(minutes=10)
@@ -65,21 +68,21 @@ def source_identity_text(entry: dict[str, Any]) -> str:
 
 
 def is_canonical_report_source(entry: dict[str, Any], *, legacy_lock: bool = False) -> bool:
-    sources = {CANONICAL_REPORT_SOURCE, FALLBACK_REPORT_SOURCE}
+    sources = {CANONICAL_REPORT_SOURCE, *FALLBACK_REPORT_SOURCES}
     if legacy_lock and entry.get("canonical_source_locked") is True and entry.get("canonical_identity") == "wrestlinginc_results":
         sources.add("wrestlinginc")
     host = (urlsplit(str(entry.get("url") or entry.get("source_url") or "")).hostname or "").lower().removeprefix("www.")
     source = host.removesuffix(".com")
     if source not in sources or host != f"{source}.com" or str(entry.get("source") or source).lower() != source:
         return False
-    if legacy_lock and source == FALLBACK_REPORT_SOURCE:
+    if legacy_lock and source in FALLBACK_REPORT_SOURCES and not (source == TERTIARY_REPORT_SOURCE and entry.get("canonical_source_locked") is True and entry.get("canonical_identity") == "wrestlinginc_results" and not entry.get("source_selection_policy")):
         # An old pending row is not proof that fallback was elected on time.
         # Only our durable, deadline-bound reservation can establish this lock.
         try:
             selected_at = _parse_timestamp(str(entry.get("discovered_at") or ""))
             deadline = report_fallback_deadline(str(entry.get("date_local") or entry.get("date") or ""))
             if (entry.get("canonical_source_locked") is not True or
-                    entry.get("source_selection_policy") != REPORT_SOURCE_POLICY or
+                    entry.get("source_selection_policy") not in ({REPORT_SOURCE_POLICY, LEGACY_REPORT_SOURCE_POLICY} if source == FALLBACK_REPORT_SOURCE else {REPORT_SOURCE_POLICY}) or
                     selected_at is None or selected_at.tzinfo is None or selected_at < deadline):
                 return False
         except (ValueError, TypeError):
@@ -104,7 +107,7 @@ def report_fallback_deadline(date_iso: str) -> datetime:
 
 def choose_report_source(candidates: list[dict[str, Any]], date_iso: str,
                          now: datetime | None = None) -> dict[str, Any] | None:
-    """Elect once: Ringside by the deadline, otherwise Wrestleview after it.
+    """Elect once: timely Ringside, then Wrestleview, then WrestlingInc after the deadline.
 
     Callers pass already identity-validated candidates. Existing locks are handled
     before this election. A timestamp proves timely Ringside publication even if
@@ -131,7 +134,7 @@ def choose_report_source(candidates: list[dict[str, Any]], date_iso: str,
         if published.tzinfo is not None and published <= deadline:
             return candidate
     if now >= deadline:
-        return next((c for c in candidates if report_source_name(c) == FALLBACK_REPORT_SOURCE), None)
+        return next((c for source in (FALLBACK_REPORT_SOURCE, TERTIARY_REPORT_SOURCE) for c in candidates if report_source_name(c) == source), None)
     return None
 
 
@@ -394,16 +397,37 @@ def candidate_date_evidence(entry: dict[str, Any], expected_date: str, *, timezo
         feed_dates = {stamp.date().isoformat() for stamp in stamps if stamp is not None}
     else:
         feed_dates = set()
-    if report_source_name(entry) == FALLBACK_REPORT_SOURCE and not explicit:
+    legacy_wi = report_source_name(entry) == TERTIARY_REPORT_SOURCE and entry.get("canonical_source_locked") is True and entry.get("canonical_identity") == "wrestlinginc_results" and not entry.get("source_selection_policy")
+    if report_source_name(entry) in FALLBACK_REPORT_SOURCES and not explicit and not legacy_wi:
         matches = False  # Publication time cannot establish a fallback show's date.
     elif explicit:
         matches = expected.isoformat() in explicit
-        if report_source_name(entry) == FALLBACK_REPORT_SOURCE:
+        if report_source_name(entry) in FALLBACK_REPORT_SOURCES:
             matches = matches and explicit == {expected.isoformat()}
     else:
         next_date = (expected + timedelta(days=1)).isoformat()
         matches = bool(feed_dates & {expected.isoformat(), next_date})
     return {"matches": matches, "explicit_content_dates": explicit, "feed_timestamp_dates": feed_dates}
+
+
+def explicit_special_results_identity(raw: str, aliases: Iterable[str]) -> bool:
+    """An event name immediately qualifying Results outranks a weekly brand, not a contextual mention."""
+    blob = _slug(raw).replace("_", " ")
+    # Never match across the title/slug boundary following an earlier Results.
+    first = re.search(r"\b(?:results|risultati)\b", blob)
+    if first is None:
+        return False
+    blob = blob[:first.end()]
+    for alias in aliases:
+        name = _slug(str(alias)).replace("_", " ").removesuffix(" results")
+        if len(name) < 4:
+            continue
+        if re.search(rf"\b{re.escape(name)}(?: (?:wwe|raw|nxt|smackdown|aew|dynamite|collision)){{0,2}} (?:results|risultati)\b", blob):
+            return True
+        # Explicit parenthetical naming of a separate same-day broadcast.
+        if re.search(rf"\(\s*{re.escape(name)}\s*,\s*(?:2nd|second)\s+(?:raw|nxt|smackdown|dynamite|collision)\s+of the day\s*\)", raw, re.I):
+            return True
+    return False
 
 
 def configured_special_event_identity(entry: dict[str, Any], registry: dict[str, Any], *, results_required: bool = False) -> tuple[dict[str, Any] | None, str]:
@@ -413,9 +437,7 @@ def configured_special_event_identity(entry: dict[str, Any], registry: dict[str,
     if results_required and not explicit_report:
         return None, "rejected_non_results_event_article"
     weekly_cfg = _load(REPORTS_CONFIG, {"reports": []})
-    for weekly in weekly_cfg.get("reports", []) if isinstance(weekly_cfg, dict) else []:
-        if isinstance(weekly, dict) and matches_weekly_result_identity(raw, weekly, allow_branded_modifier=False, allow_special_editions=False):
-            return None, "rejected_conflicting_weekly_identity"
+    weekly_conflict = any(isinstance(weekly, dict) and matches_weekly_result_identity(raw, weekly, allow_branded_modifier=False, allow_special_editions=False) for weekly in weekly_cfg.get("reports", [])) if isinstance(weekly_cfg, dict) else False
     blob = _slug(raw).replace("_", " ")
     matches: list[tuple[int, dict[str, Any]]] = []
     for event in registry.get("events", []):
@@ -432,7 +454,7 @@ def configured_special_event_identity(entry: dict[str, Any], registry: dict[str,
             night_aliases = list(night.get("aliases") or [])
             aliases = event_aliases + night_aliases
             hits = sorted({str(a) for a in aliases if a and len(_slug(str(a))) >= 4 and _slug(str(a)).replace("_", " ") in blob}, key=len, reverse=True)
-            if not hits:
+            if not hits or (weekly_conflict and not explicit_special_results_identity(raw, aliases)):
                 continue
             night_date = str(night.get("date_local") or "")
             date_evidence = candidate_date_evidence(
@@ -469,7 +491,7 @@ def configured_special_event_identity(entry: dict[str, Any], registry: dict[str,
             matches.append((score, metadata))
     matches.sort(key=lambda item: item[0], reverse=True)
     if not matches or (len(matches) > 1 and matches[0][0] == matches[1][0]):
-        return None, "ambiguous_event_match" if matches else "event_alias_not_found"
+        return None, "ambiguous_event_match" if matches else "rejected_conflicting_weekly_identity" if weekly_conflict else "event_alias_not_found"
     return matches[0][1], ("special_event_report_identity_match" if results_required else
                            "configured_special_event_identity_match")
 
@@ -494,12 +516,12 @@ def reserve_report(candidate: dict[str, Any], identity: dict[str, Any], *, now: 
     state = _load(pending_path, {"reports": []}); rows = state.get("reports", []) if isinstance(state, dict) else []
     url = normalize_url(str(candidate.get("url") or candidate.get("source_url") or "")); key = str(identity.get("report_key") or "")
     locked = next((r for r in rows if isinstance(r, dict) and r.get("report_key") == key and r.get("canonical_source_locked") is True and r.get("status") not in {"published", "already_published"}), None)
-    if locked is None and report_source_name(candidate) == FALLBACK_REPORT_SOURCE:
+    if locked is None and report_source_name(candidate) in FALLBACK_REPORT_SOURCES:
         day = str(identity.get("date_local") or identity.get("date") or "")
         rome = ZoneInfo("Europe/Rome")
         local = now.replace(tzinfo=rome) if now.tzinfo is None else now.astimezone(rome)
         if local < report_fallback_deadline(day):
-            raise ValueError("Wrestleview report cannot be reserved before 08:30 Europe/Rome")
+            raise ValueError("Fallback report cannot be reserved before 08:30 Europe/Rome")
     existing = next((r for r in rows if isinstance(r, dict) and r.get("report_key") == key and r.get("normalized_url") == url), None)
     if existing is None:
         existing = {**identity, "source_url": url, "normalized_url": url, "source": candidate.get("source"), "source_title": candidate.get("title"), "published": candidate.get("published"), "published_at": candidate.get("published_at"), "updated": candidate.get("updated"), "discovered_at": now.isoformat(), "source_selection_policy": REPORT_SOURCE_POLICY, "status": "waiting_publish_after", "last_checked_at": None, "readiness": None, "retry_count": 0}

@@ -151,12 +151,17 @@ def infer_show_date(job: dict[str, Any], created_at: str | None = None) -> str:
 
 
 def load_special_events() -> list[dict[str, Any]]:
-    for path in (EFFECTIVE_SPECIAL_EVENTS_FILE, SPECIAL_EVENTS_CONFIG):
+    # Persisted effective state may predate an owner-approved seed update.
+    # Preserve effective precedence while retaining newly added seed identities.
+    by_key = {}
+    for path in (SPECIAL_EVENTS_CONFIG, EFFECTIVE_SPECIAL_EVENTS_FILE):
         data = load_json(path, {})
         events = data.get("events", []) if isinstance(data, dict) else []
-        if isinstance(events, list) and events:
-            return [item for item in events if isinstance(item, dict)]
-    return []
+        if isinstance(events, list):
+            for item in events:
+                if isinstance(item, dict) and item.get("key"):
+                    by_key[item["key"]] = item
+    return list(by_key.values())
 
 
 def infer_special_event_identity(
@@ -262,8 +267,14 @@ def build_registry_entry(job: dict[str, Any], *, wp_post_id: Any = None, link: s
         return None
     show_date, explicit_source_date = infer_show_date_with_provenance(job, created_at)
     identity: dict[str, str] = {}
+    # Reconcile dual-branded specials from original headline/slug, not the
+    # broad weekly keyword matcher or generated Italian title.
+    from modules.simone_report_integrity import special_event_report_identity
+    match, _ = special_event_report_identity(job, {"events": load_special_events()})
+    if match and match.get("date_local") == show_date:
+        report_id = "special_event_manual"
     if report_id == "special_event_manual":
-        identity = infer_special_event_identity(
+        identity = ({"event_key": match["event_key"], "night_key": match["night_key"], "report_id": match["night_key"], "report_key": match["report_key"], "show_date": match["date_local"]} if match and match.get("date_local") == show_date else None) or infer_special_event_identity(
             job, show_date, explicit_source_date=explicit_source_date
         ) or fallback_special_event_identity(job, show_date)
         show_date = identity.get("show_date", show_date)
