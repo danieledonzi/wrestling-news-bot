@@ -145,8 +145,14 @@ def _ordinary_anchor(anchor, base: str) -> str:
     if not label or _LINK_LABEL_NOISE.fullmatch(label) or not re.search(r"\w", label):
         return ""
     for node in [anchor, *anchor.parents]:
-        if getattr(node, "name", None) in {"nav", "aside", "footer", "header", "button"}:
+        name = getattr(node, "name", None)
+        if name in {"nav", "aside", "footer", "header", "button"}:
             return ""
+        # Document-wide theme/advertising flags (e.g. Ringside's
+        # rsn-ad-staging-active) do not describe the link's local context.
+        # Keep checking all actual content ancestors and the anchor itself.
+        if name in {"html", "body", "[document]"}:
+            continue
         attrs = getattr(node, "attrs", {}) or {}
         hints = " ".join([str(attrs.get("id", "")), *map(str, attrs.get("class", [])), *map(str, attrs.get("rel", []))])
         if _LINK_NOISE.search(hints) or "sponsored" in attrs.get("rel", []):
