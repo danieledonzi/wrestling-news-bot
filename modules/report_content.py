@@ -81,11 +81,22 @@ def media_urls(node: Tag, base_url: str) -> list[str]:
 
 def extract_report_blocks(source_html: str, source_url: str) -> list[dict]:
     soup = BeautifulSoup(source_html, "html.parser")
-    root = next((soup.select_one(sel) for sel in CONTENT_SELECTORS if soup.select_one(sel)), None)
+    is_wrestlinginc = (urlsplit(source_url).hostname or "").lower().removeprefix("www.") == "wrestlinginc.com"
+    # WrestlingInc live articles are siblings; selecting the first .live-article
+    # captures only one update. Traverse the entire editorial article instead.
+    root = soup.select_one("article.news-post") if is_wrestlinginc else None
+    if root is None:
+        root = next((soup.select_one(sel) for sel in CONTENT_SELECTORS if soup.select_one(sel)), None)
     if root is None:
         raise ValueError("Report body container not found")
     for node in root.select(NOISE_SELECTOR):
         node.decompose()
+    if is_wrestlinginc:
+        live = root.select_one("section.live-blog")
+        if live is not None and "ended" not in live.get("class", []):
+            raise ValueError("WrestlingInc live report not ended")
+        for node in root.select(".byline-container,.lead-image-holder,.add-on-google-widget,.live-top,.live-metadata,.raptive-video-player"):
+            node.decompose()
     blocks: list[dict] = []
     is_wrestleview = (urlsplit(source_url).hostname or "").lower().removeprefix("www.") == "wrestleview.com"
 
@@ -126,6 +137,10 @@ def extract_report_blocks(source_html: str, source_url: str) -> list[dict]:
                     return
         if node.name in {"h2", "h3", "h4", "h5", "h6"}:
             emit_text(node, "heading", level=node.name)
+        elif is_wrestlinginc and node.name == "li" and "live-entry" in node.get("class", []):
+            for child in node.children:
+                if isinstance(child, Tag):
+                    walk(child)
         elif node.name == "li":
             # One item, even if WordPress nests a paragraph inside it.
             emit_text(node, "paragraph", list_type=node.parent.name if node.parent.name in {"ul", "ol"} else "ul")

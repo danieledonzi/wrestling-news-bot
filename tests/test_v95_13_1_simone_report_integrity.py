@@ -43,13 +43,9 @@ def test_noncanonical_snme_results_is_binding_hard_skip_not_news():
     }
     classified = massy.classify_entries([item], set(), set(), sunday_night_main_event_registry())
 
-    assert classified["report_candidates"] == []
     assert classified["news_candidates_for_menzo"] == []
-    assert len(classified["hard_skipped"]) == 1
-    skipped = classified["hard_skipped"][0]
-    assert skipped["reason"] == "report_source_not_preferred"
-    assert skipped["original_report_reason"] == "special_event_report_identity_match"
-    assert skipped["special_event_match"]["event_key"] == "wwe_sunday_night_main_event_2026"
+    assert len(classified["report_candidates"]) == 1
+    assert classified["report_candidates"][0]["special_event_match"]["event_key"] == "wwe_sunday_night_main_event_2026"
 
 
 def test_canonical_snme_results_routes_to_simone_with_structured_identity():

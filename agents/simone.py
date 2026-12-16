@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from modules.simone_report_integrity import PENDING_REPORTS, candidate_date_evidence, dynamic_special_event_match, is_canonical_report_source, load_effective_registry, matches_weekly_result_identity, normalize_url, reserve_report, source_identity_text, weekly_special_override
-from modules.simone_report_integrity import choose_report_source, report_source_name, report_fallback_deadline, REPORT_SOURCE_POLICY, REPORT_FALLBACK_AFTER_LOCAL
+from modules.simone_report_integrity import explicit_special_results_identity, choose_report_source, report_source_name, report_fallback_deadline, REPORT_SOURCE_POLICY, REPORT_FALLBACK_AFTER_LOCAL
 from modules.report_source_dates import report_page_date
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -269,7 +269,7 @@ def candidate_matches_special_report(candidate: dict[str, Any], report: dict[str
         return False, "rejected_non_results_event_article"
     reports_cfg = load_json(REPORTS_CONFIG, {"reports": []})
     for weekly in reports_cfg.get("reports", []) if isinstance(reports_cfg, dict) else []:
-        if isinstance(weekly, dict) and matches_weekly_result_identity(explicit_raw, weekly, allow_branded_modifier=False, allow_special_editions=False):
+        if isinstance(weekly, dict) and matches_weekly_result_identity(explicit_raw, weekly, allow_branded_modifier=False, allow_special_editions=False) and not explicit_special_results_identity(explicit_raw, report.get("aliases", [])):
             return False, "rejected_conflicting_weekly_identity"
     if not any(alias and alias in explicit_blob for alias in aliases):
         return False, "event_alias_not_found"
@@ -285,7 +285,7 @@ def choose_special_report_candidate(candidates: list[dict[str, Any]], report: di
         ok, reason = candidate_matches_special_report(c, report)
         if ok:
             matches.append(c)
-        elif reason != "event_alias_not_found":
+        elif reason != "event_alias_not_found" and any(normalize(a) in normalize(source_identity_text(c)) for a in report.get("aliases", []) if a):
             rejections.append(reason)
     if not matches:
         for reason in ["rejected_conflicting_weekly_identity", "rejected_non_results_event_article"]:
@@ -450,7 +450,7 @@ def _canonical_structured_special_match(candidate: dict[str, Any]) -> bool:
         "aliases": match.get("aliases") or (match.get("match_evidence") or {}).get("alias_hits") or [],
         "date": match.get("date_local"),
     }
-    return candidate_matches_special_report(candidate, report, legacy_lock=True)[0]
+    return candidate_matches_special_report(candidate, report)[0]
 
 
 def candidate_report_identity(candidate: dict[str, Any], report: dict[str, Any], date_iso: str, *, legacy_lock: bool = False, registry: dict[str, Any] | None = None) -> tuple[bool, str]:
@@ -499,7 +499,7 @@ def choose_report_candidate(candidates: list[dict[str, Any]], report: dict[str, 
     # can be elected, and never before the fallback deadline.
     expected_day = DAY_NAMES.get(str(report.get("expected_day_after") or "").lower())
     page_check_due = now is not None and (expected_day is None or rome_time(now).weekday() == expected_day)
-    if chosen is None and page_check_due and rome_time(now) >= report_fallback_deadline(date_iso):
+    if (chosen is None or report_source_name(chosen) == "wrestlinginc") and page_check_due and rome_time(now) >= report_fallback_deadline(date_iso):
         for index, (candidate, matched, reason) in enumerate(evaluated):
             if matched or not reason.startswith("source_show_date_"):
                 continue
@@ -812,7 +812,7 @@ def run_simone(massy_board: dict[str, Any] | None = None) -> dict[str, Any]:
         "version": SIMONE_VERSION,
         "generated_at": utc_now(),
         "mode": "report_director",
-        "source_policy": {"version": REPORT_SOURCE_POLICY, "primary": "ringsidenews", "fallback": "wrestleview", "fallback_after_local": REPORT_FALLBACK_AFTER_LOCAL, "timezone": "Europe/Rome", "locked_source_is_final": True},
+        "source_policy": {"version": REPORT_SOURCE_POLICY, "primary": "ringsidenews", "fallback": "wrestleview", "tertiary": "wrestlinginc", "fallback_after_local": REPORT_FALLBACK_AFTER_LOCAL, "timezone": "Europe/Rome", "locked_source_is_final": True},
         "input": {
             "massy_version": board.get("version") if isinstance(board, dict) else None,
             "report_candidates": len(report_candidates),

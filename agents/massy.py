@@ -213,7 +213,7 @@ def is_wrestlinginc_source(source: str) -> bool:
 
 
 def is_preferred_report_source(entry: dict[str, Any]) -> bool:
-    # Discovery accepts both authorized sources. Simone alone elects the source
+    # Discovery accepts all authorized sources. Simone alone elects the source
     # and enforces the 08:30 fallback boundary and permanent source lock.
     return is_canonical_report_source(entry)
 
@@ -362,6 +362,7 @@ def classify_entries(entries: list[dict[str, Any]], already_worked_urls: set[str
                     original_report_reason=report_reason or "report_like_title",
                     show_hint=show_hint,
                     preferred_report_source="ringsidenews",
+                    authorized_report_sources=["ringsidenews", "wrestleview", "wrestlinginc"],
                     special_event_match=entry.get("special_event_match"),
                 ))
                 continue

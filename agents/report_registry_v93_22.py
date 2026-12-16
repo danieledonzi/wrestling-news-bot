@@ -262,8 +262,14 @@ def build_registry_entry(job: dict[str, Any], *, wp_post_id: Any = None, link: s
         return None
     show_date, explicit_source_date = infer_show_date_with_provenance(job, created_at)
     identity: dict[str, str] = {}
+    # Reconcile dual-branded specials from original headline/slug, not the
+    # broad weekly keyword matcher or generated Italian title.
+    from modules.simone_report_integrity import special_event_report_identity
+    match, _ = special_event_report_identity(job, {"events": load_special_events()})
+    if match and match.get("date_local") == show_date:
+        report_id = "special_event_manual"
     if report_id == "special_event_manual":
-        identity = infer_special_event_identity(
+        identity = ({"event_key": match["event_key"], "night_key": match["night_key"], "report_id": match["night_key"], "report_key": match["report_key"], "show_date": match["date_local"]} if match and match.get("date_local") == show_date else None) or infer_special_event_identity(
             job, show_date, explicit_source_date=explicit_source_date
         ) or fallback_special_event_identity(job, show_date)
         show_date = identity.get("show_date", show_date)

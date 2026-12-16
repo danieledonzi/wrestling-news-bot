@@ -144,10 +144,10 @@ def test_workshop_retains_full_manifest_and_native_embeds_beyond_120_blocks(tmp_
     assert "[embed]https://twitter.com/WWE/status/123[/embed]" in captured[0]
 
 
-def test_old_wrestlinginc_source_requires_existing_explicit_lock():
+def test_wrestlinginc_source_discovery_and_existing_explicit_lock():
     candidate = {"source": "wrestlinginc", "url": "https://www.wrestlinginc.com/aew-all-in-results-8-30-2026", "title": "AEW All In Results 8/30/2026"}
     report = {"aliases": ["All In"], "date": "2026-08-30"}
-    assert not simone.candidate_matches_special_report(candidate, report)[0]
+    assert simone.candidate_matches_special_report(candidate, report)[0]
     assert not simone.candidate_matches_special_report(candidate, report, legacy_lock=True)[0]
     locked = {**candidate, "canonical_source_locked": True, "canonical_identity": "wrestlinginc_results"}
     assert simone.candidate_matches_special_report(locked, report, legacy_lock=True)[0]
