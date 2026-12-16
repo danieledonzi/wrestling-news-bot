@@ -50,3 +50,18 @@ def test_wrestlinginc_extraction_preserves_real_live_entry_boundaries(monkeypatc
     assert [rendered.index(m) for m in markers] == sorted(rendered.index(m) for m in markers)
     with pytest.raises(ValueError, match="not ended"):
         extract_report_blocks(html.replace("live-blog ended", "live-blog"), url)
+
+
+def test_real_cena_manual_record_with_stale_effective_registry(monkeypatch, tmp_path):
+    stale = tmp_path / "effective.json"
+    stale.write_text('{"events":[{"key":"unrelated","status":"confirmed"}]}')
+    monkeypatch.setattr(registry, "EFFECTIVE_SPECIAL_EVENTS_FILE", stale)
+    entry = registry.build_registry_entry({
+        "kind":"report", "source":"ringsidenews", "source_title":TITLE,
+        "source_url":"https://www.ringsidenews.com/wwe-john-cena-classic-raw-results-highlights-key-moments-december-14-2026/",
+        "title":"WWE John Cena Classic del 14 dicembre 2026 - risultati e momenti salienti",
+        "date":"2026-12-15",
+    }, wp_post_id=17056)
+    assert entry["report_key"] == "special_event_wwe_john_cena_classic_2026_main_2026_12_14"
+    assert simone.report_already_published(entry, {}, {"items":[entry]}, [])
+    assert not simone.report_already_published({"report_key":"wwe_raw_2026_12_14"}, {}, {"items":[entry]}, [])

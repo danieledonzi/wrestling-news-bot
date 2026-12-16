@@ -828,6 +828,32 @@
       "nights": [],
       "source": "owner_approved_aaa_identity_awaiting_confirmed_date",
       "schedule_note": "Use broadcast dates; later weekly parts require separate dated identities. No inferred dates."
+    },
+    {
+      "key": "wwe_john_cena_classic_2026",
+      "promotion": "WWE",
+      "brand": "Raw",
+      "event_name": "John Cena Classic",
+      "event_type": "Special",
+      "priority": "medium",
+      "status": "confirmed",
+      "coverage_policy": "report_and_post_event_freeze",
+      "category_hint": "WWE",
+      "aliases": [
+        "John Cena Classic",
+        "WWE John Cena Classic"
+      ],
+      "nights": [
+        {
+          "night_key": "wwe_john_cena_classic_2026_main",
+          "label": "Main show",
+          "date_local": "2026-12-14",
+          "report_publish_after_local": "06:30",
+          "enabled": true
+        }
+      ],
+      "source": "owner_confirmed_published_report_identity",
+      "replaces_weekly_report_ids": []
     }
   ]
 }

@@ -151,12 +151,17 @@ def infer_show_date(job: dict[str, Any], created_at: str | None = None) -> str:
 
 
 def load_special_events() -> list[dict[str, Any]]:
-    for path in (EFFECTIVE_SPECIAL_EVENTS_FILE, SPECIAL_EVENTS_CONFIG):
+    # Persisted effective state may predate an owner-approved seed update.
+    # Preserve effective precedence while retaining newly added seed identities.
+    by_key = {}
+    for path in (SPECIAL_EVENTS_CONFIG, EFFECTIVE_SPECIAL_EVENTS_FILE):
         data = load_json(path, {})
         events = data.get("events", []) if isinstance(data, dict) else []
-        if isinstance(events, list) and events:
-            return [item for item in events if isinstance(item, dict)]
-    return []
+        if isinstance(events, list):
+            for item in events:
+                if isinstance(item, dict) and item.get("key"):
+                    by_key[item["key"]] = item
+    return list(by_key.values())
 
 
 def infer_special_event_identity(
