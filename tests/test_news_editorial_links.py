@@ -105,13 +105,22 @@ ANDRADE_BODY = """<article><div class="entry-content rsn-single-content">
 </div></article>"""
 
 
-def test_original_editorial_paragraphs_and_canonical_contract(monkeypatch):
+@pytest.mark.parametrize("full_page", [False, True])
+def test_original_editorial_paragraphs_and_canonical_contract(monkeypatch, full_page):
     from agents import source_body
     from modules import editorial_media_links
-    _,_,new_elements,_,new_diag=bob.extract_elements(BASE,ANDRADE_BODY)
+    source = ANDRADE_BODY
+    if full_page:
+        # Actual global theme classes observed on Ringside pages; these
+        # describe page-wide advertising infrastructure, not an ad container.
+        source = ('<html><body class="wp-singular single-post rsn-adpushup-sticky-disabled '
+                  'rsn-freestar-live-active rsn-ad-staging-active right-sidebar">'
+                  '<div class="site"><main class="site-main">'
+                  + ANDRADE_BODY + '</main></div></body></html>')
+    _,_,new_elements,_,new_diag=bob.extract_elements(BASE,source)
     with monkeypatch.context() as m:
         m.setattr(editorial_media_links,"capture_news_links",editorial_media_links.capture_inline_media)
-        _,_,old_elements,_,old_diag=bob.extract_elements(BASE,ANDRADE_BODY)
+        _,_,old_elements,_,old_diag=bob.extract_elements(BASE,source)
     assert [e["text"] for e in new_elements]==[e["text"] for e in old_elements]
     assert len(new_elements)==6
     new_contract=source_body.contract_from_elements(BASE,new_elements,new_diag)
@@ -134,3 +143,53 @@ def test_mixed_malformed_ordinary_keeps_independent_media_pair():
     assert soup.find("a",href=IG).get_text()=="video"
     assert soup.find("a",href=STORY).get_text()=="riferimento originale"
     assert "OWTVLINK" not in out
+
+@pytest.mark.parametrize("tag, attrs", [
+    ("div", 'class="ad-slot"'), ("div", 'class="related-story"'),
+    ("div", 'class="newsletter"'), ("aside", ""), ("nav", ""),
+    ("footer", ""), ("header", ""), ("button", ""),
+])
+def test_global_theme_metadata_does_not_weaken_local_noise(tag, attrs):
+    source = (
+        '<html class="ad-enabled"><body class="rsn-ad-staging-active">'
+        '<article><div class="entry-content"><p>Earlier reports covered '
+        '<a href="' + OTHER + '">the story</a>.</p>'
+        '<' + tag + ' ' + attrs + '><p><a href="/excluded/">Another story</a></p></'
+        + tag + '><p><a rel="sponsored" href="/sponsor/">Sponsor story</a></p></div>'
+        '</article></body></html>'
+    )
+    soup = BeautifulSoup(source, "html.parser")
+    items = []
+    for node in soup.find_all("p"):
+        item = {"type": "text", "text": bob.clean_text(node.get_text(" "))}
+        capture_news_links(item, node, BASE)
+        items.append(item)
+    assert [link["url"] for link in items[0]["inline_editorial_links"]] == [OTHER]
+    assert not items[1].get("inline_editorial_links")
+    assert not items[2].get("inline_editorial_links")
+
+
+def test_ringside_full_page_reaches_verified_internal_link_resolver():
+    from types import SimpleNamespace
+    from modules.editorial_internal_links import resolve_internal_links
+    source = ('<html><body class="rsn-ad-staging-active"><article>'
+              '<div class="entry-content"><p>Earlier reports covered '
+              '<a href="' + OTHER + '">the story</a> and '
+              '<a href="/unpublished/">another story</a>.</p></div></article></body></html>')
+    _,_,elements,_,_=bob.extract_elements(BASE, source)
+    units=bob.build_translation_units(elements)
+    body=bob.render_body(elements,{u["id"]:u["text"] for u in units})
+    root="https://news.openwrestlingtv.com"
+    dest=root+"/wwe/previous-article/"
+    calls=[]
+    def fetch(url, **kwargs):
+        calls.append(url)
+        return SimpleNamespace(status_code=200,json=lambda: [
+            {"id":123,"link":dest,"status":"publish","type":"post","content":{"protected":False}}
+        ])
+    history={"old":{"source_url":OTHER,"wp_post_id":123,"wp_link":dest,"status":"publish"}}
+    out,diag=resolve_internal_links(body,history,source_url=BASE,root=root,enabled=True,fetch=fetch)
+    assert [a["href"] for a in BeautifulSoup(out,"html.parser").find_all("a")] == [
+        dest, "https://www.ringsidenews.com/unpublished/"
+    ]
+    assert diag["rewritten"]==1 and len(calls)==1
