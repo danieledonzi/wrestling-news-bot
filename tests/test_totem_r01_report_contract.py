@@ -474,3 +474,63 @@ def test_weekly_first_valid_source_lock_wins_over_later_alternate(tmp_path, monk
     rows = json.loads(simone.PENDING_REPORTS.read_text())["reports"]
     assert next(row for row in rows if row.get("canonical_source_locked"))["source_url"] == first_url
     assert all(row.get("source_url") != alternate_url or row.get("canonical_source_locked") is not True for row in rows)
+
+
+def test_combined_aew_one_key_all_sources_and_date():
+    for source, host, title in [
+        ("ringsidenews", "ringsidenews.com", "AEW Dynamite/Collision Results, Highlights and Key Moments for December 16, 2026"),
+        ("wrestleview", "wrestleview.com", "AEW Dynamite/Collision Results - 12/16/26"),
+        ("wrestlinginc", "wrestlinginc.com", "AEW Dynamite & Collision Results 12/16/26 W/ Live Updates"),
+        ("ringsidenews", "ringsidenews.com", "AEW Collision and Dynamite Results 12/16/26"),
+    ]:
+        c = {**candidate(title, f"https://www.{host}/aew-dynamite-collision-results-december-16-2026"), "source": source}
+        assert simone.combined_aew_results(c)
+        assert simone.candidate_matches_report(c, weekly("aew_dynamite"), "2026-12-16")
+        assert not simone.candidate_matches_report(c, weekly("aew_collision"), "2026-12-16")
+        assert not simone.candidate_matches_report(c, weekly("aew_dynamite"), "2026-12-15")
+    contextual = candidate("AEW Dynamite Results 12/16/26 - Collision preview", "https://www.ringsidenews.com/aew-dynamite-results-december-16-2026")
+    assert not simone.combined_aew_results(contextual)
+    assert not simone.combined_aew_results(candidate("AEW Dynamite/Collision Quick Results 12/16/26"))
+
+
+def test_combined_aew_replay_and_owner_retirement(tmp_path, monkeypatch):
+    paths, _ = _isolated_simone(tmp_path, monkeypatch, datetime(2026, 12, 17, 7, 0, tzinfo=ROME))
+    cfg = tmp_path / "weekly.json"
+    cfg.write_text(json.dumps({"reports":[weekly("aew_dynamite"), weekly("aew_collision")]}))
+    monkeypatch.setattr(simone, "REPORTS_CONFIG", cfg)
+    url = "https://www.ringsidenews.com/aew-dynamitecollision-results-highlights-key-moments-december-16-2026"
+    title = "AEW Dynamite/Collision Results, Highlights and Key Moments for December 16, 2026"
+    c = candidate(title, url, "Thu, 17 Dec 2026 00:31:00 +0000")
+    def pending(show, date, status, source_title, source_url):
+        return {"report_key":show+"_"+date.replace("-","_"), "report_id":show,"date_local":date,
+                "publish_date_local":"2026-12-17", "publish_after":"06:30","status":status,
+                "source":"ringsidenews","source_title":source_title,"source_url":source_url,"normalized_url":source_url,"canonical_source_locked":True}
+    old = pending("aew_dynamite","2026-12-02",simone.OWNER_RETIRED_STATUS,
+                  "AEW Dynamite/Collision Results December 2, 2026","https://www.ringsidenews.com/aew-dynamitecollision-results-december-2-2026")
+    secondary = pending("aew_collision","2026-12-16","waiting_publish_after",title,url)
+    paths["PENDING_REPORTS"].write_text(json.dumps({"reports":[old,secondary]}))
+    result = simone.run_simone({"report_candidates":[c]})
+    assert [r["report_key"] for r in result["ready_reports"]] == ["aew_dynamite_2026_12_16"]
+    assert "Dynamite e Collision" in result["ready_reports"][0]["title"]
+    again = simone.run_simone({"report_candidates":[]})
+    assert [r["report_key"] for r in again["ready_reports"]] == ["aew_dynamite_2026_12_16"]
+    assert "Dynamite e Collision" in again["ready_reports"][0]["title"]
+    assert json.loads(paths["PENDING_REPORTS"].read_text())["reports"][0] == old
+    published = {"report_key":"aew_dynamite_2026_12_16","source_title":title,"source_url":url,"wp_post_id":123}
+    paths["SIMONE_REPORT_HISTORY_FILE"].write_text(json.dumps({published["report_key"]:published}))
+    after = simone.run_simone({"report_candidates":[c]})
+    assert not after["ready_reports"]
+    assert next(r for r in json.loads(paths["PENDING_REPORTS"].read_text())["reports"] if r["report_id"]=="aew_collision")["status"] == "already_published"
+
+
+def test_combined_aew_completion_requires_primary_date_and_publication():
+    c = {"report_key":"aew_collision_2026_12_16"}
+    record = {"report_key":"aew_dynamite_2026_12_16","source_title":"AEW Dynamite/Collision Results December 16, 2026",
+              "source_url":"https://www.ringsidenews.com/aew-dynamitecollision-results-december-16-2026","wp_post_id":123}
+    def covered(r):
+        return simone.report_already_published(c, {r["report_key"]:r}, {"items":[]}, [])
+    assert covered(record)
+    assert not covered({**record, "wp_post_id":None})
+    assert not covered({**record, "status":"dry_run"})
+    assert not covered({**record, "source_title":"AEW Dynamite Results December 16, 2026","source_url":"https://www.ringsidenews.com/aew-dynamite-results-december-16-2026"})
+    assert not covered({**record, "report_key":"aew_dynamite_2026_12_09"})
