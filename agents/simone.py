@@ -356,6 +356,48 @@ def _record_source_url(record: dict[str, Any]) -> str:
     return str(record.get("source_url") or record.get("url") or job.get("source_url") or job.get("url") or "")
 
 
+# A combined broadcast is one editorial report. Keep Dynamite's canonical key
+# and recognize Collision coverage only from dated, real publication evidence.
+OWNER_RETIRED_STATUS = "retired_owner_no_recovery"
+TERMINAL_PENDING_STATUSES = {"published", "already_published", OWNER_RETIRED_STATUS}
+
+
+def combined_aew_results(candidate: dict[str, Any]) -> bool:
+    explicit = normalize(source_identity_text(candidate))
+    return bool(re.search(
+        r"\baew\s+(?:dynamite\s*(?:(?:and|e)\s+)?(?:aew\s+)?collision|"
+        r"collision\s*(?:(?:and|e)\s+)?(?:aew\s+)?dynamite)\s+(?:results|risultati)\b",
+        explicit,
+    )) and not bool(re.search(r"\b(?:quick results|spoilers?|preview|predictions?)\b", explicit))
+
+
+def combined_aew_title(report: dict[str, Any], date_iso: str, candidate: dict[str, Any]) -> str:
+    title = build_report_title(report, date_iso)
+    if report.get("id") == "aew_dynamite" and combined_aew_results(candidate):
+        return title.replace("AEW Dynamite", "AEW Dynamite e Collision", 1)
+    return title
+
+
+def combined_aew_covers_collision(report: dict[str, Any], record: dict[str, Any], *, keyed_report_key: str = "") -> bool:
+    key = str(report.get("report_key") or "")
+    if not re.fullmatch(r"aew_collision_\d{4}_\d{2}_\d{2}", key):
+        return False
+    date_iso = key[-10:].replace("_", "-")
+    job = record.get("job") if isinstance(record.get("job"), dict) else {}
+    stored_key = str(record.get("report_key") or job.get("report_key") or keyed_report_key)
+    if stored_key != "aew_dynamite_" + key[-10:]:
+        return False
+    if not published_record_compatible(record, require_evidence=True) or str(record.get("status") or "").lower() == "dry_run":
+        return False
+    candidate = {"source_title": record.get("source_title") or job.get("source_title"),
+                 "source_url": _record_source_url(record)}
+    if not combined_aew_results(candidate):
+        return False
+    explicit = source_identity_text(candidate)
+    dates = candidate_date_evidence({**candidate, "source_title": explicit + " " + re.sub(r"[-_]+", " ", explicit)}, date_iso)
+    return dates["matches"] and dates["explicit_content_dates"] == {date_iso}
+
+
 def published_report_closes_identity(report: dict[str, Any], record: dict[str, Any], *, keyed_report_key: str = "") -> bool:
     """Recognize a completed obligation without electing or authorizing a source.
 
@@ -415,7 +457,8 @@ def report_already_published(report: dict[str, Any], status: dict[str, Any], reg
     records.extend((item, True, '') for item in items if isinstance(item, dict))
     records.extend((run, True, '') for run in manual_runs if isinstance(run, dict))
     for record, require_evidence, stored_key in records:
-        if published_report_closes_identity(report, record, keyed_report_key=stored_key):
+        if (published_report_closes_identity(report, record, keyed_report_key=stored_key)
+                or combined_aew_covers_collision(report, record, keyed_report_key=stored_key.removeprefix("history:"))):
             return True
         if not published_record_compatible(record, require_evidence=require_evidence):
             continue
@@ -465,7 +508,10 @@ def candidate_report_identity(candidate: dict[str, Any], report: dict[str, Any],
     special, _reason = dynamic_special_event_match(candidate, special_cfg)
     if special:
         return False, "rejected_special_event_as_weekly"
-    if not matches_weekly_result_identity(explicit, report):
+    combined = combined_aew_results(candidate)
+    if combined and report.get("id") == "aew_collision":
+        return False, "combined_aew_owned_by_dynamite"
+    if not (combined and report.get("id") == "aew_dynamite") and not matches_weekly_result_identity(explicit, report):
         return False, "rejected_conflicting_weekly_identity"
     date_evidence = candidate_date_evidence(candidate, date_iso)
     if not date_evidence["matches"]:
@@ -532,6 +578,7 @@ def _pending_lock(report_key: str) -> dict[str, Any] | None:
         if isinstance(row, dict)
         and row.get("report_key") == report_key
         and row.get("canonical_source_locked") is True
+        and row.get("status") not in TERMINAL_PENDING_STATUSES
         and row.get("source_url")
     ), None)
 
@@ -562,13 +609,18 @@ def run_simone(massy_board: dict[str, Any] | None = None) -> dict[str, Any]:
     # Validate legacy pending rows and establish a lock only from canonical identity.
     pending_seed = load_json(PENDING_REPORTS, {"reports": []})
     pending_seed_rows = pending_seed.get("reports", []) if isinstance(pending_seed, dict) else []
+    retired_keys = {str(row.get("report_key")) for row in pending_seed_rows if isinstance(row, dict) and row.get("status") == OWNER_RETIRED_STATUS}
     locked_keys = {str(row.get("report_key")) for row in pending_seed_rows if isinstance(row, dict) and row.get("canonical_source_locked") is True}
     for row in pending_seed_rows:
-        if not isinstance(row, dict) or row.get("status") in {"published", "already_published"}:
+        if not isinstance(row, dict) or row.get("status") in TERMINAL_PENDING_STATUSES:
             continue
         key = str(row.get("report_key") or "")
         weekly_cfg = next((x for x in reports if isinstance(x, dict) and str(x.get("id")) == str(row.get("report_id"))), None)
         special_report = next((x for x in expected_special if str(x.get("report_key")) == key), None)
+        if row.get("report_id") == "aew_collision" and combined_aew_results(_pending_candidate(row)) and report_already_published(row, status, publication_registry, manual_runs):
+            row["status"] = "already_published"
+            row["identity_reason"] = "covered_by_combined_aew_report"
+            continue
         candidate = _pending_candidate(row)
         valid = candidate_matches_report(candidate, weekly_cfg, str(row.get("date_local") or ""), legacy_lock=True, registry=special_cfg) if weekly_cfg else bool(special_report and candidate_matches_special_report(candidate, special_report, legacy_lock=True)[0])
         if not valid and (weekly_cfg or special_report):
@@ -617,6 +669,13 @@ def run_simone(massy_board: dict[str, Any] | None = None) -> dict[str, Any]:
             continue
         reserve_report(candidate, canonical_report, now=now, pending_path=PENDING_REPORTS)
 
+    combined_primary_dates = {
+        str(row.get("date_local")) for row in pending_seed_rows
+        if isinstance(row, dict) and row.get("report_id") == "aew_dynamite"
+        and row.get("canonical_source_locked") is True
+        and row.get("status") not in TERMINAL_PENDING_STATUSES
+        and combined_aew_results(_pending_candidate(row))
+    }
     ready: list[dict[str, Any]] = []
     waiting: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
@@ -631,6 +690,9 @@ def run_simone(massy_board: dict[str, Any] | None = None) -> dict[str, Any]:
             continue
         report_id = str(report.get("id") or "")
         report_key, date_iso, publish_date_iso = discovery_report_identity(report, now)
+        if report_key in retired_keys:
+            skipped.append({"report_id": report_id, "report_key": report_key, "decision": "skip", "reason": OWNER_RETIRED_STATUS})
+            continue
         override = weekly_special_override(report, date_iso, special_cfg)
         if override:
             skipped.append({"report_id": report_id, "report_key": report_key,
@@ -642,6 +704,9 @@ def run_simone(massy_board: dict[str, Any] | None = None) -> dict[str, Any]:
         if report_already_published(completed, status, publication_registry, manual_runs):
             skipped.append({**completed, 'decision': 'skip', 'reason': 'already_published'})
             continue
+        if report_id == "aew_collision" and date_iso in combined_primary_dates:
+            skipped.append({**completed, "decision": "skip", "reason": "combined_aew_owned_by_dynamite"})
+            continue
         locked = _pending_lock(report_key)
         if locked:
             locked_candidate = _pending_candidate(locked)
@@ -652,6 +717,9 @@ def run_simone(massy_board: dict[str, Any] | None = None) -> dict[str, Any]:
         else:
             chosen, reason = choose_report_candidate(report_candidates, report, date_iso, now=now, publish_date_iso=publish_date_iso)
         if chosen:
+            title = combined_aew_title(report, date_iso, chosen)
+            if report_id == "aew_dynamite" and combined_aew_results(chosen):
+                combined_primary_dates.add(date_iso)
             item = {
                 "report_id": report_id,
                 "report_key": report_key,
@@ -745,7 +813,7 @@ def run_simone(massy_board: dict[str, Any] | None = None) -> dict[str, Any]:
     pending_state = load_json(PENDING_REPORTS, {"reports": []})
     pending_rows = pending_state.get("reports", []) if isinstance(pending_state, dict) else []
     for pending_row in pending_rows:
-        if not isinstance(pending_row, dict) or pending_row.get("status") in {"published", "already_published"}:
+        if not isinstance(pending_row, dict) or pending_row.get("status") in TERMINAL_PENDING_STATUSES:
             continue
         key = str(pending_row.get("report_key") or "")
         weekly_cfg = next((x for x in reports if isinstance(x, dict) and str(x.get("id")) == str(pending_row.get("report_id"))), None)
@@ -761,13 +829,13 @@ def run_simone(massy_board: dict[str, Any] | None = None) -> dict[str, Any]:
             pending_row["status"] = "later_canonical_candidate_ignored"
             pending_row["identity_reason"] = "later_canonical_candidate_ignored"
     for row in pending_rows:
-        if not isinstance(row, dict) or row.get("status") in {"published", "already_published", "invalid_canonical_identity", "later_canonical_candidate_ignored"}:
+        if not isinstance(row, dict) or row.get("status") in TERMINAL_PENDING_STATUSES | {"invalid_canonical_identity", "later_canonical_candidate_ignored"}:
             continue
         report = {**row, "source_url": row.get("source_url"), "url": row.get("source_url"), "source_title": row.get("source_title"), "report_id": row.get("report_id") or row.get("night_key"), "categories": row.get("categories") or [x for x in ["Editoriali", row.get("category")] if x], "counts_as_news": False, "decision": "ready_for_bob_or_v92", "reason": "pending_queue_replay"}
         weekly_cfg = next((x for x in reports if isinstance(x, dict) and str(x.get("id")) == str(row.get("report_id"))), None)
         special_expected = next((x for x in expected_special if str(x.get("report_key")) == str(row.get("report_key"))), None)
         if weekly_cfg:
-            report["title"] = build_report_title(weekly_cfg, str(row.get("date_local") or ""))
+            report["title"] = combined_aew_title(weekly_cfg, str(row.get("date_local") or ""), report)
             report["report_type"] = "weekly"
         elif special_expected:
             report["title"] = special_expected["title"]
@@ -777,6 +845,11 @@ def run_simone(massy_board: dict[str, Any] | None = None) -> dict[str, Any]:
             row["status"] = "already_published"
             if not any(item.get('report_key') == report.get('report_key') and item.get('reason') == 'already_published' for item in skipped):
                 skipped.append({**report, "decision": "skip", "reason": "already_published"})
+            continue
+        if report.get("report_key") in retired_keys:
+            continue
+        if report.get("report_id") == "aew_collision" and str(row.get("date_local")) in combined_primary_dates:
+            skipped.append({**report, "decision": "skip", "reason": "combined_aew_owned_by_dynamite"})
             continue
         if not pending_due(row, now):
             row["status"] = "waiting_publish_after"; waiting.append({**report, "decision": "waiting", "reason": "waiting_publish_after"})
