@@ -215,7 +215,10 @@ def reconcile_candidates(candidates, registry, reference, *, cutoff=None, pendin
     groups = defaultdict(list)
     observations = []
     seen = set()
-    for candidate in [*candidates, *persisted]:
+    # Check the locked article's original evidence before current feed metadata.
+    # A headline/timestamp edit on the same URL cannot change its reservation.
+    locked_sources = [source for source in persisted if source_evidence(source)["url"] in previous_by_url]
+    for candidate in [*locked_sources, *candidates, *persisted]:
         if not isinstance(candidate, dict):
             continue
         row = evaluate_candidate(candidate, registry, reference, weekly)

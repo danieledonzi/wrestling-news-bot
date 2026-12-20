@@ -10,7 +10,9 @@ code_root=pathlib.Path(__file__).resolve()
 code_root=code_root.parents[2] if code_root.parent.name == "ops" else ROOT
 if str(code_root) not in sys.path:
     sys.path.insert(0, str(code_root))
-from modules.report_assurance import PREFIX, alert_text, coverage, notification_delta
+from modules.report_assurance import (
+    PREFIX, alert_text, closed_report_keys, coverage, notification_delta, retained_report_issues,
+)
 def now(): return dt.datetime.now(UTC)
 def stamp(v):
     try:return dt.datetime.fromisoformat(str(v).replace("Z","+00:00")).astimezone(UTC)
@@ -161,16 +163,16 @@ def main():
             reconciliation["activation_date"]=marker["first_event_date"]
         active=bool(reconciliation.get("activation_date"))
         issues.update(report_issues(pending,history,latest,t,assurance_active=active))
+        publications=read_json(newsroom/"report_publication_registry.json") if active else {}
         if active:
-            report_coverage=coverage(expected,pending,history,
-                read_json(newsroom/"report_publication_registry.json"),latest,
+            report_coverage=coverage(expected,pending,history,publications,latest,
                 read_json(newsroom/"special_events_effective.json"),t,
                 infrastructure=bool(issues.keys() & {"stale_cycle","service","wordpress","feeds","timer"}))
             issues.update({PREFIX+key:alert_text(key,row)
                            for key,row in report_coverage.items() if row["alert"]})
         # A report dropping out of a bounded snapshot is not a resolution.
-        issues.update({key:value for key,value in previous.items()
-                       if key.startswith(PREFIX) and key[len(PREFIX):] not in report_coverage})
+        closed=closed_report_keys(history,publications,expected,pending)
+        issues.update(retained_report_issues(previous,report_coverage,closed))
     except Exception as e:
         issues["report_telemetry"]="Telemetria report non leggibile: "+type(e).__name__
         issues.update({key:value for key,value in previous.items() if key.startswith(PREFIX)})

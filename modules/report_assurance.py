@@ -22,6 +22,23 @@ def _published_keys(history, publications, snapshot):
     return keys
 
 
+def closed_report_keys(history, publications, snapshot, pending):
+    closed = _published_keys(history, publications, snapshot)
+    closed.update(row.get("report_key") for row in pending.get("reports", [])
+                  if isinstance(row, dict) and row.get("status") in {
+                      "retired_owner_no_recovery", "published", "already_published",
+                  })
+    return closed
+
+
+def retained_report_issues(previous, current_coverage, closed):
+    """Keep unresolved incidents after the coverage window without hiding late closure."""
+    return {key: value for key, value in previous.items()
+            if key.startswith(PREFIX)
+            and key[len(PREFIX):] not in current_coverage
+            and key[len(PREFIX):] not in closed}
+
+
 def _due(day, clock):
     try:
         return datetime.combine(date.fromisoformat(day) + timedelta(days=1), clock, ROME)

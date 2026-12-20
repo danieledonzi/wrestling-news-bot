@@ -232,3 +232,29 @@ def test_calendar_refresh_cannot_revive_cancelled_event():
     ])
     assert calendar["events"][0]["status"] == "cancelled"
     assert diagnostics["skipped"][0]["reason"] == "curated_event_suspended"
+
+
+def test_feed_metadata_edit_does_not_invalidate_locked_source(newsroom):
+    run(RINGSIDE)
+    newsroom["now"] = clock(7)
+    edited = {**RINGSIDE, "title": "AEW World's End Results December 19, 2026",
+              "published": "Sun, 20 Dec 2026 00:01:00 +0000"}
+    result = run(edited)
+    assert [row["report_key"] for row in result["ready_reports"]] == [KEY]
+    assert pending()[0]["source_title"] == RINGSIDE["title"]
+    assert pending()[0]["source_url"] == RINGSIDE["url"]
+
+
+def test_expired_alert_resolves_on_late_authoritative_evidence():
+    from modules.report_assurance import closed_report_keys, retained_report_issues
+
+    previous = {PREFIX + KEY: "Report mancante"}
+    later = datetime(2026, 12, 25, 10, 0, tzinfo=ROME)
+    snapshot = {"calendar_reconciliation": {"activation_date": DAY},
+                "expected_special_events": [{"report_key": KEY, "date": DAY}]}
+    assert coverage(snapshot, {}, {}, {}, {}, {}, later) == {}
+    assert retained_report_issues(previous, {}, set()) == previous
+    late_history = {KEY: {"wp_post_id": 17482}}
+    assert not retained_report_issues(previous, {}, closed_report_keys(late_history, {}, snapshot, {}))
+    retired = {"reports": [{"report_key": KEY, "status": simone.OWNER_RETIRED_STATUS}]}
+    assert not retained_report_issues(previous, {}, closed_report_keys({}, {}, snapshot, retired))
