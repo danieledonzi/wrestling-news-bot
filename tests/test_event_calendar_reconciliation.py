@@ -370,3 +370,47 @@ def test_locked_multinight_report_survives_partial_calendar_refresh(newsroom):
     assert run()["ready_reports"][0]["report_key"] == key
     newsroom["calendar"] = {"events": []}
     assert run()["ready_reports"][0]["report_key"] == key
+
+
+def test_locked_publish_deadline_survives_calendar_omission(newsroom):
+    calendar = {"events": [{**EVENT, "status": "confirmed",
+                           "nights": [{**NIGHT, "report_publish_after_local": "10:00"}]}]}
+    newsroom["calendar"] = calendar
+    run(RINGSIDE)
+    assert pending()[0]["publish_after"] == "10:00"
+    newsroom["calendar"] = {"events": []}
+    newsroom["now"] = clock(7)
+    assert not run()["ready_reports"]
+    assert pending()[0]["publish_after"] == "10:00"
+    newsroom["now"] = clock(10)
+    assert run()["ready_reports"][0]["report_key"] == KEY
+
+
+def test_source_keyed_alert_resolves_when_report_identity_is_established():
+    from modules.report_assurance import closed_report_keys, retained_report_issues
+
+    suffix = "ringsidenews.com/aew-worlds-end-results-highlights-key-moments-december-19-2026"
+    old_key = PREFIX + "source:" + suffix
+    previous = {old_key: "fonte trovata, identità da verificare"}
+    earlier = {"calendar_reconciliation": {"activation_date": DAY, "observations": [{
+        "event_name": "Worlds End", "observed_date": "2026-12-20",
+        "source": RINGSIDE, "decision": "unverified_source_date"}]}}
+    assert coverage(earlier, {}, {}, {}, {}, {}, clock(10))[old_key[len(PREFIX):]]["alert"]
+    established = {"calendar_reconciliation": {"activation_date": DAY, "observations": [{
+        "event_name": "Worlds End", "date": DAY, "report_key": KEY,
+        "source": RINGSIDE, "decision": "editorial_date"}]}}
+    assert not retained_report_issues(previous, {}, closed_report_keys({}, {}, established, {}))
+    history = {KEY: {"report_key": KEY, "wp_post_id": 17482, "source_url": RINGSIDE["url"]}}
+    assert not retained_report_issues(previous, {}, closed_report_keys(history, {}, {}, {}))
+    assert coverage(earlier, {}, history, {}, {}, {}, clock(10)) == {}
+
+
+def test_watchdog_respects_custom_locked_publication_deadline():
+    snapshot = {"calendar_reconciliation": {"activation_date": DAY},
+                "expected_special_events": [{"report_key": KEY, "date": DAY}]}
+    row = {"report_key": KEY, "date_local": DAY, "publish_after": "11:00",
+           "publish_date_local": "2026-12-20", "status": "waiting_publish_after",
+           "canonical_source_locked": True, "source_url": RINGSIDE["url"]}
+    outcome = coverage(snapshot, {"reports": [row]}, {}, {}, {}, {}, clock(10, 30))
+    assert outcome[KEY]["status"] == "attesa legittima"
+    assert not outcome[KEY]["alert"]

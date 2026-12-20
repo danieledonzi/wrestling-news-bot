@@ -722,6 +722,21 @@ def run_simone(massy_board: dict[str, Any] | None = None) -> dict[str, Any]:
             reconciled = reconciled_report(row)
             if datetime.fromisoformat(reconciled["due_at_local"]) >= earliest_due:
                 special_schedule[key] = reconciled
+    # An already elected source retains its original embargo. When a later
+    # calendar has a stricter deadline, use the stricter time for replay too.
+    for reservation in pending_seed_rows:
+        if not isinstance(reservation, dict) or reservation.get("canonical_source_locked") is not True:
+            continue
+        key = reservation.get("report_key")
+        scheduled = special_schedule.get(key)
+        if not scheduled:
+            continue
+        reserved_day = reservation.get("publish_date_local") or next_calendar_date(scheduled["date"])
+        reserved_time = str(reservation.get("publish_after") or "06:30")
+        reserved_due = parse_local_event_time(reserved_day or "", reserved_time)
+        if reserved_due and reserved_due > datetime.fromisoformat(scheduled["due_at_local"]):
+            special_schedule[key] = {**scheduled, "publish_date_local": reserved_day,
+                                     "publish_after": reserved_time, "due_at_local": reserved_due.isoformat()}
     expected_special = [report for report in special_schedule.values()
                         if rome_time(now) >= datetime.fromisoformat(report["due_at_local"])]
     for row in pending_seed_rows:
@@ -991,7 +1006,8 @@ def run_simone(massy_board: dict[str, Any] | None = None) -> dict[str, Any]:
         if report.get("report_id") == "aew_collision" and str(row.get("date_local")) in combined_primary_dates:
             skipped.append({**report, "decision": "skip", "reason": "combined_aew_owned_by_dynamite"})
             continue
-        if not pending_due(row, now):
+        special_due = datetime.fromisoformat(special_expected["due_at_local"]) if special_expected else None
+        if not pending_due(row, now) or (special_due and rome_time(now) < special_due):
             row["status"] = "waiting_publish_after"; waiting.append({**report, "decision": "waiting", "reason": "waiting_publish_after"})
             continue
         valid_pending = candidate_matches_report(report, weekly_cfg, str(row.get("date_local") or ""), legacy_lock=True, registry=special_cfg) if weekly_cfg else valid_pending_special(report, special_expected, reconciled_by_key)

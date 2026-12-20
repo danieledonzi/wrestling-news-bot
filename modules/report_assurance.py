@@ -22,6 +22,13 @@ def _published_keys(history, publications, snapshot):
     return keys
 
 
+def _source_incident_key(source_url):
+    url = urlsplit(str(source_url or ""))
+    if url.hostname and url.path:
+        return f"source:{url.hostname.removeprefix('www.')}{url.path.rstrip('/')}"
+    return None
+
+
 def closed_report_keys(history, publications, snapshot, pending, calendar=None):
     closed = _published_keys(history, publications, snapshot)
     pending_rows = [row for row in pending.get("reports", []) if isinstance(row, dict)]
@@ -37,6 +44,21 @@ def closed_report_keys(history, publications, snapshot, pending, calendar=None):
         closed.update(row.get("report_key")
                       for row in [*pending_rows, *snapshot.get("expected_special_events", [])]
                       if event.get("key") and row.get("event_key") == event["key"])
+    # A missing-date incident initially has only a source key. Once that
+    # source has a canonical identity, coverage is tracked under its report key.
+    reconciliation = snapshot.get("calendar_reconciliation") or {}
+    for observation in reconciliation.get("observations", []):
+        if observation.get("report_key"):
+            closed.update(_source_incident_key(source.get("url"))
+                          for source in observation.get("sources", [observation.get("source") or {}]))
+    closed.discard(None)
+    history_rows = [{**row, "report_key": row.get("report_key") or key}
+                    for key, row in history.items() if isinstance(row, dict)]
+    records = [*pending_rows, *history_rows, *publications.get("items", [])]
+    for row in records:
+        if isinstance(row, dict) and row.get("report_key") in closed:
+            closed.add(_source_incident_key(row.get("source_url") or row.get("normalized_url")))
+    closed.discard(None)
     return closed
 
 
@@ -45,7 +67,8 @@ def retained_report_issues(previous, current_coverage, closed):
     return {key: value for key, value in previous.items()
             if key.startswith(PREFIX)
             and key[len(PREFIX):] not in current_coverage
-            and key[len(PREFIX):] not in closed}
+            and key[len(PREFIX):] not in closed
+            and key[len(PREFIX):].replace("source:www.", "source:", 1) not in closed}
 
 
 def _due(day, clock):
@@ -63,9 +86,7 @@ def _canonical_key(observation):
     if day and event:
         return f"special_event_{event}_main_{day.replace('-', '_')}"
     if observation.get("observed_date") and observation.get("decision") in PROBLEM_DECISIONS:
-        url = urlsplit((observation.get("source") or {}).get("url", ""))
-        if url.hostname and url.path:
-            return f"source:{url.hostname}{url.path}"
+        return _source_incident_key((observation.get("source") or {}).get("url"))
     return None
 
 
@@ -103,6 +124,7 @@ def coverage(snapshot, pending, history, publications, latest, calendar, now, *,
     outcomes = {row["report_key"]: row for row in latest.get("results", [])
                 if isinstance(row, dict) and row.get("report_key")}
     schedule = {row["report_key"]: row for row in snapshot.get("expected_special_events", [])}
+    closed_sources = closed_report_keys(history, publications, snapshot, pending)
     observations = {}
     for observation in reconciliation.get("observations", []):
         if observation.get("related_report_key"):
@@ -110,6 +132,8 @@ def coverage(snapshot, pending, history, publications, latest, calendar, now, *,
             # establishes coverage of the same event night.
             continue
         key = _canonical_key(observation)
+        if key and key.startswith("source:") and key in closed_sources:
+            continue
         if observation.get("decision") == "calendar_date_conflict":
             competing = [scheduled_key for scheduled_key, row in schedule.items()
                          if row.get("event_key") == observation.get("event_key")]
@@ -135,7 +159,9 @@ def coverage(snapshot, pending, history, publications, latest, calendar, now, *,
             key = f"special_event_{night_key}_{day.replace('-', '_')}"
             adopted = next((k for k, item in observations.items() if item.get("calendar_report_key") == key), key)
             if night.get("enabled", True):
-                schedule.setdefault(adopted, {**event, "date": day})
+                schedule.setdefault(adopted, {**event, "date": day,
+                                              "publish_after": night.get("report_publish_after_local")
+                                              or calendar.get("default_report_publish_after_local")})
             else:
                 excluded.add(adopted)
     output = {}
@@ -155,6 +181,18 @@ def coverage(snapshot, pending, history, publications, latest, calendar, now, *,
         if (not check or (day or observed_day) < cutoff or check.date() < now.date() - timedelta(days=3)
                 or check.date() > now.date() + timedelta(days=1)):
             continue
+        deadlines = []
+        for record in (expected, reserved):
+            if not (record.get("publish_after") and day):
+                continue
+            try:
+                clock = time.fromisoformat(record["publish_after"])
+                publish_day = record.get("publish_date_local")
+                deadlines.append(datetime.combine(date.fromisoformat(publish_day), clock, ROME)
+                                 if publish_day else _due(day, clock))
+            except (TypeError, ValueError):
+                continue
+        embargo = max((deadline for deadline in deadlines if deadline), default=check)
         state = reserved.get("status")
         event_key = expected.get("event_key") or expected.get("key") or observed.get("event_key") or reserved.get("event_key")
         source = reserved.get("source_url") or publisher.get("source_url") or (observed.get("source") or {}).get("url")
@@ -163,8 +201,8 @@ def coverage(snapshot, pending, history, publications, latest, calendar, now, *,
             outcome, component, action = "evento escluso o cancellato", "Calendario", "Nessuna"
         elif key in published or state in {"published", "already_published"}:
             outcome, component, action = "pubblicato", "Registro pubblicazioni", "Nessuna"
-        elif now < check:
-            outcome, component, action = "attesa legittima", "Simone", "Attendere le 09:00"
+        elif now < max(check, embargo):
+            outcome, component, action = "attesa legittima", "Simone", "Attendere l'orario previsto"
         else:
             outcome, component, action = _diagnosis(reserved, publisher, observed, infrastructure)
         output[key] = {
