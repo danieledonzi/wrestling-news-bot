@@ -22,6 +22,7 @@ EFFECTIVE_REGISTRY = ROOT / "state" / "newsroom" / "special_events_effective.jso
 PENDING_REPORTS = ROOT / "state" / "newsroom" / "simone_pending_reports.json"
 SCHEDULE_REPORT_DIR = ROOT / "reports"
 SCHEDULE_RUNTIME_DIR = ROOT / "state" / "newsroom" / "special_events_schedule_runtime"
+SUSPENDED_EVENT_STATUSES = {"cancelled", "canceled", "postponed", "excluded", "retired", "disabled"}
 TRUSTED_PROMOTIONS = {"WWE", "AEW", "TNA", "ROH", "AAA"}
 CANONICAL_REPORT_SOURCE = "ringsidenews"
 FALLBACK_REPORT_SOURCE = "wrestleview"
@@ -227,6 +228,9 @@ def build_effective_registry(seed: dict[str, Any], proposals: Iterable[dict[str,
         target = exact or (possible[0] if possible else None)
         if target is None:
             events.append(event); by_key[event["key"]] = event
+        elif str(target.get("status") or "").lower() in SUSPENDED_EVENT_STATUSES:
+            diagnostics["skipped"].append({"key": target.get("key"), "reason": "curated_event_suspended"})
+            continue
         else:
             # Never delete curated fields; runtime confirmation/date information may advance them.
             target.update({k: v for k, v in event.items() if v is not None and k in {"status", "nights", "venue", "location", "source", "last_verified_at_utc"}})
@@ -284,6 +288,22 @@ def load_effective_registry(now: datetime | None = None) -> tuple[dict[str, Any]
     now = now or datetime.now(timezone.utc)
     seed = _load(SEED_REGISTRY, {})
     prior = _load(EFFECTIVE_REGISTRY, {})
+    if isinstance(prior, dict) and isinstance(prior.get("events"), list) and isinstance(seed, dict):
+        prior_events = {row.get("key"): row for row in prior["events"] if isinstance(row, dict)}
+        suspensions_changed = False
+        for event in seed.get("events", []):
+            if (not isinstance(event, dict) or not event.get("key")
+                    or str(event.get("status") or "").lower() not in SUSPENDED_EVENT_STATUSES):
+                continue
+            cached = prior_events.get(event["key"])
+            if cached is None:
+                prior["events"].append(copy.deepcopy(event))
+                suspensions_changed = True
+            elif cached.get("status") != event["status"] or cached.get("nights") != event.get("nights", []):
+                cached.update(status=event["status"], nights=copy.deepcopy(event.get("nights", [])))
+                suspensions_changed = True
+        if suspensions_changed:
+            _write(EFFECTIVE_REGISTRY, prior)
     refreshed = str(prior.get("refreshed_at_utc") or "") if isinstance(prior, dict) else ""
     try:
         age = now - datetime.fromisoformat(refreshed.replace("Z", "+00:00"))
