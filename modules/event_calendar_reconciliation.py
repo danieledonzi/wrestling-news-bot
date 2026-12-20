@@ -123,34 +123,45 @@ def evaluate_candidate(candidate, registry, reference, weekly_reports):
     events = [event for event in raw_events if isinstance(event, dict)]
     matches = _known_events(name, events)
     if len(matches) > 1:
-        return {"source": evidence, "event_name": name, "decision": "ambiguous_event_identity",
-                "observed_date": _source_observed_date(evidence)}
-    event = matches[0] if matches else None
-    if not event and any(matches_weekly_result_identity(name + " Results", weekly)
-                         for weekly in weekly_reports if isinstance(weekly, dict)):
+        promotion_hint = name.partition(" ")[0].upper()
+        promotion_matches = [row for row in matches if row.get("promotion") == promotion_hint]
+        matches = promotion_matches or matches
+    if not matches and any(matches_weekly_result_identity(name + " Results", weekly)
+                           for weekly in weekly_reports if isinstance(weekly, dict)):
         return None
-    unknown = _unknown_name(name) if not event else None
-    if not event and not unknown:
+    unknown = _unknown_name(name) if not matches else None
+    if not matches and not unknown:
         return None
     # Extract from the headline and normalized article slug, never the timestamp.
     slug = unquote(urlsplit(evidence["url"]).path.rstrip("/").rsplit("/", 1)[-1])
     date_reference = {"title": evidence["title"] + " " + re.sub(r"[-_]+", " ", slug), "url": evidence["url"]}
     dates = candidate_date_evidence(date_reference, reference.isoformat())["explicit_content_dates"]
     if len(dates) != 1:
-        # Preserve the existing scheduled-event grammar, including documented
-        # date evidence from the source timestamp for a confirmed single show.
-        if not dates and event and event.get("status") in CONFIRMED:
-            matched, _ = special_event_report_identity(evidence, {"events": [event]})
+        # Keep the existing confirmed-calendar identity check when it can
+        # validate the original source timestamp and choose a single night.
+        if not dates and matches:
+            matched, _ = special_event_report_identity(evidence, {"events": matches})
             if matched:
                 return {**matched, "source": evidence, "date": matched["date_local"],
                         "decision": "calendar_confirmed"}
-        return {"source": evidence, "event_name": name, "decision": "unverified_source_date",
-                "event_key": event.get("key") if event else None,
+        return {"source": evidence, "event_name": name,
+                "decision": "ambiguous_event_identity" if len(matches) > 1 else "unverified_source_date",
+                "event_key": matches[0].get("key") if len(matches) == 1 else None,
                 "observed_date": _source_observed_date(evidence)}
     try:
         event_date = date.fromisoformat(next(iter(dates)))
     except ValueError:
         return None
+    if len(matches) > 1:
+        dated_matches = [row for row in matches if any(
+            isinstance(night, dict) and night.get("date_local") == event_date.isoformat()
+            for night in row.get("nights", [])
+        )]
+        if len(dated_matches) != 1:
+            return {"source": evidence, "event_name": name, "decision": "ambiguous_event_identity",
+                    "date": event_date.isoformat(), "observed_date": _source_observed_date(evidence)}
+        matches = dated_matches
+    event = matches[0] if matches else None
     promotion, event_name = (event.get("promotion"), event.get("event_name")) if event else unknown
     key = event.get("key") if event else f"{promotion.lower()}_{event_name_key(event_name)}_{event_date.year}"
     row = {"event_key": key, "event_name": event_name, "promotion": promotion,
@@ -176,7 +187,10 @@ def evaluate_candidate(candidate, registry, reference, weekly_reports):
                 ordinal = {"one": "1", "two": "2", "three": "3"}.get(label, label)
                 if not str(night_key).endswith("_night_" + ordinal):
                     return {**row, "decision": "calendar_date_conflict"}
-            return {**row, "night_key": night_key, "decision": "calendar_confirmed"}
+            return {**row, "night_key": night_key,
+                    "decision": "calendar_confirmed" if status in CONFIRMED else "editorial_date"}
+        if len(same_date) > 1:
+            return {**row, "decision": "ambiguous_event_identity"}
         return {**row, "decision": "calendar_excluded" if same_date else "calendar_date_conflict"}
     if MULTI_NIGHT.search(name) or policy.startswith("multi_night"):
         return {**row, "decision": "unverified_night"}

@@ -258,3 +258,20 @@ def test_expired_alert_resolves_on_late_authoritative_evidence():
     assert not retained_report_issues(previous, {}, closed_report_keys(late_history, {}, snapshot, {}))
     retired = {"reports": [{"report_key": KEY, "status": simone.OWNER_RETIRED_STATUS}]}
     assert not retained_report_issues(previous, {}, closed_report_keys({}, {}, snapshot, retired))
+
+
+def test_shared_calendar_alias_resolves_by_source_date(newsroom):
+    first = {"key": "wwe_snme_december_19", "event_name": "Saturday Night's Main Event",
+             "promotion": "WWE", "aliases": ["SNME"], "status": "confirmed",
+             "nights": [{"night_key": "wwe_snme_december_19_main", "date_local": DAY}]}
+    second = {**first, "key": "wwe_snme_december_20",
+              "nights": [{"night_key": "wwe_snme_december_20_main", "date_local": "2026-12-20"}]}
+    newsroom["calendar"] = {"events": [first, second]}
+    newsroom["now"] = clock(7)
+    source = {**RINGSIDE, "title": "WWE SNME Results December 19, 2026",
+              "url": "https://www.ringsidenews.com/wwe-snme-results-2026-12-19"}
+    result = run(source)
+    assert [row["report_key"] for row in result["ready_reports"]] == [
+        "special_event_wwe_snme_december_19_main_2026_12_19",
+    ]
+    assert result["calendar_reconciliation"]["observations"][0]["decision"] == "calendar_confirmed"
