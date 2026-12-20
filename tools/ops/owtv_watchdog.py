@@ -164,14 +164,14 @@ def main():
         active=bool(reconciliation.get("activation_date"))
         issues.update(report_issues(pending,history,latest,t,assurance_active=active))
         publications=read_json(newsroom/"report_publication_registry.json") if active else {}
+        calendar=read_json(newsroom/"special_events_effective.json") if active else {}
         if active:
-            report_coverage=coverage(expected,pending,history,publications,latest,
-                read_json(newsroom/"special_events_effective.json"),t,
+            report_coverage=coverage(expected,pending,history,publications,latest,calendar,t,
                 infrastructure=bool(issues.keys() & {"stale_cycle","service","wordpress","feeds","timer"}))
             issues.update({PREFIX+key:alert_text(key,row)
                            for key,row in report_coverage.items() if row["alert"]})
         # A report dropping out of a bounded snapshot is not a resolution.
-        closed=closed_report_keys(history,publications,expected,pending)
+        closed=closed_report_keys(history,publications,expected,pending,calendar)
         issues.update(retained_report_issues(previous,report_coverage,closed))
     except Exception as e:
         issues["report_telemetry"]="Telemetria report non leggibile: "+type(e).__name__

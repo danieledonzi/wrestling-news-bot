@@ -22,12 +22,21 @@ def _published_keys(history, publications, snapshot):
     return keys
 
 
-def closed_report_keys(history, publications, snapshot, pending):
+def closed_report_keys(history, publications, snapshot, pending, calendar=None):
     closed = _published_keys(history, publications, snapshot)
-    closed.update(row.get("report_key") for row in pending.get("reports", [])
-                  if isinstance(row, dict) and row.get("status") in {
-                      "retired_owner_no_recovery", "published", "already_published",
-                  })
+    pending_rows = [row for row in pending.get("reports", []) if isinstance(row, dict)]
+    closed.update(row.get("report_key") for row in pending_rows if row.get("status") in {
+        "retired_owner_no_recovery", "published", "already_published",
+    })
+    for event in (calendar or {}).get("events", []):
+        if str(event.get("status") or "").lower() not in INACTIVE:
+            continue
+        for night in event.get("nights", []):
+            if night.get("night_key") and night.get("date_local"):
+                closed.add(f"special_event_{night['night_key']}_{night['date_local'].replace('-', '_')}")
+        closed.update(row.get("report_key")
+                      for row in [*pending_rows, *snapshot.get("expected_special_events", [])]
+                      if event.get("key") and row.get("event_key") == event["key"])
     return closed
 
 

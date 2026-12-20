@@ -288,6 +288,22 @@ def load_effective_registry(now: datetime | None = None) -> tuple[dict[str, Any]
     now = now or datetime.now(timezone.utc)
     seed = _load(SEED_REGISTRY, {})
     prior = _load(EFFECTIVE_REGISTRY, {})
+    if isinstance(prior, dict) and isinstance(prior.get("events"), list) and isinstance(seed, dict):
+        prior_events = {row.get("key"): row for row in prior["events"] if isinstance(row, dict)}
+        suspensions_changed = False
+        for event in seed.get("events", []):
+            if (not isinstance(event, dict) or not event.get("key")
+                    or str(event.get("status") or "").lower() not in SUSPENDED_EVENT_STATUSES):
+                continue
+            cached = prior_events.get(event["key"])
+            if cached is None:
+                prior["events"].append(copy.deepcopy(event))
+                suspensions_changed = True
+            elif cached.get("status") != event["status"] or cached.get("nights") != event.get("nights", []):
+                cached.update(status=event["status"], nights=copy.deepcopy(event.get("nights", [])))
+                suspensions_changed = True
+        if suspensions_changed:
+            _write(EFFECTIVE_REGISTRY, prior)
     refreshed = str(prior.get("refreshed_at_utc") or "") if isinstance(prior, dict) else ""
     try:
         age = now - datetime.fromisoformat(refreshed.replace("Z", "+00:00"))
@@ -315,10 +331,6 @@ def load_effective_registry(now: datetime | None = None) -> tuple[dict[str, Any]
             curated = seed_events.get(str(event.get("key") or ""))
             if not isinstance(curated, dict):
                 continue
-            if (str(curated.get("status") or "").lower() in SUSPENDED_EVENT_STATUSES
-                    and event.get("status") != curated["status"]):
-                event.update(status=curated["status"], nights=copy.deepcopy(curated.get("nights", [])))
-                changed = True
             for field, value in curated.items():
                 if field in runtime_owned or value is None or field in event:
                     continue

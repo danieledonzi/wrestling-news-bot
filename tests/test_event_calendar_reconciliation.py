@@ -258,6 +258,8 @@ def test_expired_alert_resolves_on_late_authoritative_evidence():
     assert not retained_report_issues(previous, {}, closed_report_keys(late_history, {}, snapshot, {}))
     retired = {"reports": [{"report_key": KEY, "status": simone.OWNER_RETIRED_STATUS}]}
     assert not retained_report_issues(previous, {}, closed_report_keys({}, {}, snapshot, retired))
+    calendar = {"events": [{**EVENT, "status": "cancelled", "nights": [NIGHT]}]}
+    assert not retained_report_issues(previous, {}, closed_report_keys({}, {}, snapshot, {}, calendar))
 
 
 def test_shared_calendar_alias_resolves_by_source_date(newsroom):
@@ -300,3 +302,25 @@ def test_bad_night_headline_does_not_disqualify_another_source(newsroom, conflic
                       {}, {}, newsroom["calendar"], clock(10))
     assert health[expected_key]["status"] == "pubblicato"
     assert not any(row["alert"] for row in health.values())
+
+
+def test_curated_cancellation_overrides_stale_calendar_on_refresh_failure(tmp_path, monkeypatch):
+    from modules import simone_report_integrity as integrity
+
+    seed = tmp_path / "static.json"
+    cached = tmp_path / "effective.json"
+    simone.write_json(seed, {"events": [{**EVENT, "status": "cancelled"}]})
+    simone.write_json(cached, {"refreshed_at_utc": "2026-12-18T00:00:00+00:00",
+                               "events": [{**EVENT, "status": "confirmed", "nights": [NIGHT]}]})
+    monkeypatch.setattr(integrity, "SEED_REGISTRY", seed)
+    monkeypatch.setattr(integrity, "EFFECTIVE_REGISTRY", cached)
+    monkeypatch.setattr(integrity, "_schedule_files", lambda: [])
+
+    def unavailable():
+        raise OSError("offline fixture")
+
+    monkeypatch.setattr(integrity, "_generate_schedule_artifact", unavailable)
+    effective, diagnostic = integrity.load_effective_registry(clock(10))
+    assert diagnostic["refresh_status"] == "refresh_failed_using_prior_state"
+    assert effective["events"][0]["status"] == "cancelled"
+    assert json.loads(cached.read_text())["events"][0]["status"] == "cancelled"
