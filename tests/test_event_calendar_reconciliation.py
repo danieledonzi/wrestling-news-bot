@@ -275,3 +275,28 @@ def test_shared_calendar_alias_resolves_by_source_date(newsroom):
         "special_event_wwe_snme_december_19_main_2026_12_19",
     ]
     assert result["calendar_reconciliation"]["observations"][0]["decision"] == "calendar_confirmed"
+
+
+@pytest.mark.parametrize("conflict_first", [True, False])
+def test_bad_night_headline_does_not_disqualify_another_source(newsroom, conflict_first):
+    event = {**EVENT, "status": "confirmed", "nights": [
+        {**NIGHT, "night_key": "aew_worlds_end_2026_night_1", "date_local": "2026-12-18",
+         "aliases": ["AEW Worlds End Night 1"]},
+        {**NIGHT, "night_key": "aew_worlds_end_2026_night_2", "aliases": ["AEW Worlds End Night 2"]},
+    ]}
+    newsroom["calendar"] = {"events": [event]}
+    newsroom["now"] = clock(10)
+    bad = {**RINGSIDE, "title": "AEW Worlds End Night 1 Results December 19, 2026"}
+    good = {**fallback("wrestleview"), "title": "AEW Worlds End Night 2 Results December 19, 2026"}
+    candidates = [bad, good] if conflict_first else [good, bad]
+    result = run(*candidates)
+    expected_key = "special_event_aew_worlds_end_2026_night_2_2026_12_19"
+    assert [(row["report_key"], row["source_url"]) for row in result["ready_reports"]] == [(expected_key, good["url"])]
+    snapshot = result["calendar_reconciliation"]
+    conflict = next(row for row in snapshot["observations"] if row["decision"] == "calendar_date_conflict")
+    assert conflict["source"]["url"] == bad["url"]
+    assert conflict["related_report_key"] == expected_key
+    health = coverage(result, {"reports": pending()}, {expected_key: {"wp_post_id": 17482}},
+                      {}, {}, newsroom["calendar"], clock(10))
+    assert health[expected_key]["status"] == "pubblicato"
+    assert not any(row["alert"] for row in health.values())

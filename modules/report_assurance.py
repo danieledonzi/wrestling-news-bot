@@ -96,6 +96,10 @@ def coverage(snapshot, pending, history, publications, latest, calendar, now, *,
     schedule = {row["report_key"]: row for row in snapshot.get("expected_special_events", [])}
     observations = {}
     for observation in reconciliation.get("observations", []):
+        if observation.get("related_report_key"):
+            # A rejected URL is diagnostic when a separate source independently
+            # establishes coverage of the same event night.
+            continue
         key = _canonical_key(observation)
         if observation.get("decision") == "calendar_date_conflict":
             competing = [scheduled_key for scheduled_key, row in schedule.items()

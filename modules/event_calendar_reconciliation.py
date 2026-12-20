@@ -247,17 +247,19 @@ def reconcile_candidates(candidates, registry, reference, *, cutoff=None, pendin
         if not source_url or source_url in seen:
             continue
         seen.add(source_url)
-        if row.get("event_key") and day:
-            groups[(row["event_key"], day)].append(row)
+        decision = row["decision"]
+        if row.get("event_key") and day and decision in VALIDATED_DECISIONS | {"uncorroborated_event"}:
+            groups[(row["event_key"], day, decision, row.get("night_key"))].append(row)
         else:
             observations.append(row)
     dates_by_event = defaultdict(set)
-    for (event_key, day), rows in groups.items():
-        if any(row["decision"] in {"editorial_date", "uncorroborated_event"} for row in rows):
+    for event_key, day, decision, _night in groups:
+        if decision in {"editorial_date", "uncorroborated_event"}:
             dates_by_event[event_key].add(day)
-    for (event_key, day), rows in groups.items():
+    eligible_coverage = defaultdict(set)
+    for (event_key, day, decision, _night), rows in groups.items():
         result = rows[0]
-        if all(row["decision"] == "uncorroborated_event" for row in rows):
+        if decision == "uncorroborated_event":
             if (len({report_source_name(row["source"]) for row in rows}) >= 2
                     and any(row["explicit_special_type"] for row in rows)):
                 result = {**result, "decision": "dynamic_validated", "night_key": f"{event_key}_main"}
@@ -278,6 +280,13 @@ def reconcile_candidates(candidates, registry, reference, *, cutoff=None, pendin
         if night and scheduled_night != night:
             result = {**result, "calendar_report_key": f"special_event_{scheduled_night}_{day.replace('-', '_')}"}
         sources = [row["source"] for row in rows]
-        observations.append({**result, "sources": sources, **(
-            {"report_key": f"special_event_{night}_{day.replace('-', '_')}"} if night else {})})
+        if night:
+            report_key = f"special_event_{night}_{day.replace('-', '_')}"
+            result = {**result, "report_key": report_key}
+            eligible_coverage[(event_key, day)].add(report_key)
+        observations.append({**result, "sources": sources})
+    for observation in observations:
+        keys = eligible_coverage.get((observation.get("event_key"), observation.get("date")), set())
+        if not observation.get("report_key") and len(keys) == 1:
+            observation["related_report_key"] = next(iter(keys))
     return observations
