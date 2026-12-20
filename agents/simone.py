@@ -11,6 +11,7 @@ from typing import Any
 from modules.simone_report_integrity import PENDING_REPORTS, candidate_date_evidence, dynamic_special_event_match, is_canonical_report_source, load_effective_registry, matches_weekly_result_identity, normalize_url, reserve_report, source_identity_text, weekly_special_override
 from modules.simone_report_integrity import explicit_special_results_identity, choose_report_source, report_source_name, report_fallback_deadline, REPORT_SOURCE_POLICY, REPORT_FALLBACK_AFTER_LOCAL
 from modules.report_source_dates import report_page_date
+from modules.event_calendar_reconciliation import reconcile_candidates, source_evidence, VALIDATED_DECISIONS
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG_DIR = ROOT / "config"
@@ -29,6 +30,8 @@ MANUAL_RUNS_FILE = STATE_DIR / "manual_runs.json"
 REPORT_REGISTRY_FILE = NEWSROOM_STATE_DIR / "report_publication_registry.json"
 SIMONE_EXPECTED_EVENTS_FILE = NEWSROOM_STATE_DIR / "simone_expected_events_latest.json"
 ARTIFACT_EXPECTED_EVENTS_FILE = ARTIFACT_DIR / "simone_expected_events_latest.json"
+
+CALENDAR_ACTIVATION_FILE = NEWSROOM_STATE_DIR / "event_calendar_activation.json"
 
 SIMONE_VERSION = "v95.22_source_independent_report_completion"
 
@@ -192,11 +195,16 @@ def special_display_name(event: dict[str, Any]) -> str:
     return name
 
 
-def build_expected_special_reports(cfg: dict[str, Any], now: datetime | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def special_report_window_hours(cfg: dict[str, Any]) -> int:
+    if not isinstance(cfg, dict):
+        return 72
+    return max(int(cfg.get("default_lookback_hours") or 18),
+               int(cfg.get("simone_special_report_window_hours") or 72))
+
+
+def build_expected_special_reports(cfg: dict[str, Any], now: datetime | None = None, *, include_not_due: bool = False) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     now = rome_time(now or rome_now())
-    lookback = int(cfg.get("default_lookback_hours") or 18) if isinstance(cfg, dict) else 18
-    # Prudential rescue window keeps just-confirmed weekend PLE/PPV diagnosable across a missed daily run.
-    window_hours = max(lookback, int(cfg.get("simone_special_report_window_hours") or 72) if isinstance(cfg, dict) else 72)
+    window_hours = special_report_window_hours(cfg)
     expected: list[dict[str, Any]] = []
     blocked: list[dict[str, Any]] = []
     events = cfg.get("events", []) if isinstance(cfg, dict) else []
@@ -218,7 +226,7 @@ def build_expected_special_reports(cfg: dict[str, Any], now: datetime | None = N
             if not due_at or not night_key:
                 blocked.append({"event_key": event.get("key"), "night_key": night_key, "reason": "invalid_special_event_schedule"})
                 continue
-            if now < due_at:
+            if now < due_at and not include_not_due:
                 blocked.append({"event_key": event.get("key"), "night_key": night_key, "reason": "not_due_yet", "due_at_local": due_at.isoformat()})
                 continue
             age_hours = (now - due_at).total_seconds() / 3600
@@ -243,6 +251,7 @@ def build_expected_special_reports(cfg: dict[str, Any], now: datetime | None = N
                 "date": date_iso,
                 "publish_date_local": publish_date_local,
                 "due_at_local": due_at.isoformat(),
+                "publish_after": due_at.strftime("%H:%M"),
                 "report_type": "special_event",
                 "event_type": event.get("event_type"),
             })
@@ -472,6 +481,11 @@ def report_already_published(report: dict[str, Any], status: dict[str, Any], reg
         # publication evidence remains valid; a report_key alone is insufficient.
         shared = report_identity_values(report) & record_identity_values(record)
         non_key = {str(report.get("event_key") or ""), str(report.get("night_key") or ""), f"manual:{report.get('event_key') or ''}", f"manual:{report.get('night_key') or ''}"}
+        job = record.get("job") if isinstance(record.get("job"), dict) else {}
+        expected_night = str(report.get("night_key") or "")
+        recorded_night = str(record.get("night_key") or job.get("night_key") or "")
+        if expected_night and recorded_night and expected_night != recorded_night:
+            continue
         if shared & {value for value in non_key if value and value != "manual:"}:
             return True
     return False
@@ -587,6 +601,60 @@ def _pending_candidate(row: dict[str, Any]) -> dict[str, Any]:
     return {**row, "url": row.get("source_url"), "title": row.get("source_title")}
 
 
+def reconciled_report(observation: dict[str, Any]) -> dict[str, Any]:
+    day = observation["date"]
+    publish_date = next_calendar_date(day)
+    name = special_display_name(observation)
+    category = "World" if observation["promotion"] == "AAA" else observation["promotion"]
+    return {
+        **{field: observation[field] for field in ("report_key", "event_key", "night_key",
+                                                    "event_name", "promotion", "date")},
+        "title": f"{name} del {date_it(day)} - risultati e momenti salienti",
+        "aliases": [observation["event_name"]],
+        "publish_after": "06:30",
+        "publish_date_local": publish_date,
+        "due_at_local": parse_local_event_time(publish_date, "06:30").isoformat(),
+        "category_hint": category,
+        "report_type": "special_event",
+        "date_authority": observation["decision"],
+    }
+
+
+def special_reservation(report, candidate, observation):
+    reservation = {
+        **report, "report_id": report["night_key"], "date_local": report["date"],
+        "event_identity": report["event_name"], "category": report["category_hint"],
+        "source_url": source_evidence(candidate)["url"],
+        "categories": [x for x in ["Editoriali", report["category_hint"]] if x],
+        "canonical_identity": f"{report_source_name(candidate)}_results",
+        "counts_as_news": False,
+    }
+    if observation and source_evidence(candidate)["url"] in {row["url"] for row in observation["sources"]}:
+        evidence = {"version": 1, "sources": observation["sources"],
+                    "date_authority": observation["decision"]}
+        prior = candidate.get("calendar_evidence") or {}
+        if observation["decision"] in {"editorial_date", "calendar_confirmed"}:
+            evidence["known_event"] = {
+                "key": report["event_key"], "event_name": report["event_name"],
+                "promotion": report["promotion"], "aliases": report["aliases"],
+                "status": "expected", "nights": [],
+            }
+        elif prior.get("known_event"):
+            evidence["known_event"] = prior["known_event"]
+        reservation["calendar_evidence"] = evidence
+    return reservation
+
+
+def valid_pending_special(candidate, report, observations):
+    if not report:
+        return False
+    if candidate.get("calendar_evidence"):
+        observation = observations.get(report["report_key"])
+        return bool(observation and is_canonical_report_source(candidate, legacy_lock=True)
+                    and any(source == source_evidence(candidate) for source in observation["sources"]))
+    return candidate_matches_special_report(candidate, report, legacy_lock=True)[0]
+
+
 def run_simone(massy_board: dict[str, Any] | None = None) -> dict[str, Any]:
     board = massy_board if isinstance(massy_board, dict) else load_json(MASSY_BOARD_FILE, {})
     report_candidates = board.get("report_candidates", []) if isinstance(board, dict) else []
@@ -604,25 +672,75 @@ def run_simone(massy_board: dict[str, Any] | None = None) -> dict[str, Any]:
     manual_runs = load_json(MANUAL_RUNS_FILE, [])
     reports = reports_cfg.get("reports", []) if isinstance(reports_cfg, dict) else []
     now = local_now()
-    expected_special, special_blocked = build_expected_special_reports(special_cfg, now)
+    activation = load_json(CALENDAR_ACTIVATION_FILE, {})
+    cutoff = activation.get("first_event_date") if isinstance(activation, dict) else None
+    _, special_blocked = build_expected_special_reports(special_cfg, now)
 
     # Validate legacy pending rows and establish a lock only from canonical identity.
     pending_seed = load_json(PENDING_REPORTS, {"reports": []})
     pending_seed_rows = pending_seed.get("reports", []) if isinstance(pending_seed, dict) else []
     retired_keys = {str(row.get("report_key")) for row in pending_seed_rows if isinstance(row, dict) and row.get("status") == OWNER_RETIRED_STATUS}
     locked_keys = {str(row.get("report_key")) for row in pending_seed_rows if isinstance(row, dict) and row.get("canonical_source_locked") is True}
+    observations = reconcile_candidates(report_candidates, special_cfg, rome_time(now).date(),
+                                        cutoff=cutoff, pending=pending_seed_rows)
+    current_observations = len(observations)
+    # Discrepancies remain visible after feed rotation. They are never used
+    # to elect a source or to validate a lock; only current or reserved proof is.
+    prior_artifact = load_json(SIMONE_EXPECTED_EVENTS_FILE, {})
+    prior_observations = (prior_artifact.get("calendar_reconciliation") or {}).get("observations", [])
+    observed_urls = {source["url"] for row in observations for source in row.get("sources", [row["source"]])}
+    stale_diagnostics = []
+    for row in prior_observations:
+        source_url = (row.get("source") or {}).get("url")
+        day = row.get("date") or row.get("observed_date")
+        if (row.get("decision") not in VALIDATED_DECISIONS and source_url not in observed_urls
+                and day and (not cutoff or day >= cutoff)
+                and day >= (rome_time(now).date() - timedelta(days=3)).isoformat()):
+            stale_diagnostics.append({**row, "outside_current_feed": True})
+    conflicting_urls = {source["url"] for row in observations
+                        if row["decision"] in {"calendar_date_conflict", "calendar_excluded",
+                                               "ambiguous_event_identity"}
+                        for source in row.get("sources", [row["source"]])}
+    special_candidates = [candidate for candidate in report_candidates
+                          if isinstance(candidate, dict) and source_evidence(candidate)["url"] not in conflicting_urls]
+    reconciled_by_key = {row["report_key"]: row for row in observations
+                         if row["decision"] in VALIDATED_DECISIONS}
+    schedule, _ = build_expected_special_reports(special_cfg, now, include_not_due=True)
+    special_schedule = {row["report_key"]: row for row in schedule
+                        if not cutoff or row["date"] >= cutoff}
+    earliest_due = rome_time(now) - timedelta(hours=special_report_window_hours(special_cfg))
+    for key, row in reconciled_by_key.items():
+        adopted = special_schedule.pop(row.get("calendar_report_key"), None)
+        if adopted:
+            special_schedule[key] = {**adopted, "report_key": key, "event_key": row["event_key"],
+                                     "night_key": row["night_key"]}
+        elif key not in special_schedule:
+            reconciled = reconciled_report(row)
+            if datetime.fromisoformat(reconciled["due_at_local"]) >= earliest_due:
+                special_schedule[key] = reconciled
+    expected_special = [report for report in special_schedule.values()
+                        if rome_time(now) >= datetime.fromisoformat(report["due_at_local"])]
     for row in pending_seed_rows:
         if not isinstance(row, dict) or row.get("status") in TERMINAL_PENDING_STATUSES:
             continue
         key = str(row.get("report_key") or "")
+        if (cutoff and key.startswith("special_event_")
+                and str(row.get("date_local") or "") < cutoff):
+            continue
         weekly_cfg = next((x for x in reports if isinstance(x, dict) and str(x.get("id")) == str(row.get("report_id"))), None)
-        special_report = next((x for x in expected_special if str(x.get("report_key")) == key), None)
+        special_report = special_schedule.get(key)
         if row.get("report_id") == "aew_collision" and combined_aew_results(_pending_candidate(row)) and report_already_published(row, status, publication_registry, manual_runs):
             row["status"] = "already_published"
             row["identity_reason"] = "covered_by_combined_aew_report"
             continue
         candidate = _pending_candidate(row)
-        valid = candidate_matches_report(candidate, weekly_cfg, str(row.get("date_local") or ""), legacy_lock=True, registry=special_cfg) if weekly_cfg else bool(special_report and candidate_matches_special_report(candidate, special_report, legacy_lock=True)[0])
+        valid = candidate_matches_report(candidate, weekly_cfg, str(row.get("date_local") or ""), legacy_lock=True, registry=special_cfg) if weekly_cfg else valid_pending_special(candidate, special_report, reconciled_by_key)
+        if source_evidence(candidate)["url"] in conflicting_urls and not weekly_cfg:
+            valid = False
+        if not valid and row.get("calendar_evidence"):
+            row["status"] = "invalid_canonical_identity"
+            row["identity_reason"] = "reconciliation_evidence_conflict"
+            continue  # Retain the elected source lock while calendar evidence conflicts.
         if not valid and (weekly_cfg or special_report):
             row["status"] = "invalid_canonical_identity"
             row["identity_reason"] = "invalid_canonical_identity"
@@ -639,35 +757,29 @@ def run_simone(massy_board: dict[str, Any] | None = None) -> dict[str, Any]:
     if isinstance(pending_seed, dict):
         pending_seed["reports"] = pending_seed_rows; pending_seed["updated_at"] = utc_now(); write_json(PENDING_REPORTS, pending_seed)
 
-    # Reserve special-event candidates immediately from Massy's authoritative
-    # structured match, including discoveries before the event becomes due.
-    for candidate in report_candidates:
-        match = candidate.get("special_event_match") if isinstance(candidate, dict) else None
-        if not isinstance(match, dict) or not match.get("report_key"):
+    for report in special_schedule.values():
+        key = report["report_key"]
+        if key in retired_keys or report_already_published(report, status, publication_registry, manual_runs):
             continue
-        validation_report = {
-            "report_key": match.get("report_key"),
-            "aliases": match.get("aliases") or (match.get("match_evidence") or {}).get("alias_hits") or [],
-            "date": match.get("date_local"),
-        }
-        valid_special, _validation_reason = candidate_matches_special_report(candidate, validation_report)
-        if not valid_special:
+        observation = reconciled_by_key.get(key)
+        if observation and observation["decision"] != "calendar_confirmed":
+            eligible = observation["sources"]
+        else:
+            eligible = [candidate for candidate in special_candidates
+                        if candidate_matches_special_report(candidate, report)[0]]
+        elected = choose_report_source(eligible, report["date"], now)
+        if not elected:
             continue
-        if report_already_published(validation_report, status, publication_registry, manual_runs):
-            continue
-        # A fallback feed can arrive first or before the deadline. Discovery
-        # must not reserve it ahead of a timely Ringside URL for this identity.
-        elected, _ = choose_special_report_candidate(report_candidates, validation_report, now=now)
-        if elected is None or report_source_name(elected) != report_source_name(candidate):
-            continue
-        try:
-            publish_date = (datetime.strptime(str(match.get("date_local")), "%Y-%m-%d").date() + timedelta(days=1)).isoformat()
-        except Exception:
-            publish_date = str(match.get("date_local") or "")
-        canonical_report = {**match, "report_id": match.get("night_key"), "event_identity": match.get("event_name"), "event_name": match.get("event_name"), "aliases": match.get("aliases") or [], "publish_date_local": publish_date, "category": match.get("category_hint"), "title": candidate.get("title"), "source_url": candidate.get("normalized_url") or candidate.get("url") or candidate.get("source_url"), "categories": [x for x in ["Editoriali", match.get("category_hint")] if x], "counts_as_news": False}
-        if report_already_published(canonical_report, status if isinstance(status, dict) else {}, publication_registry if isinstance(publication_registry, dict) else {}, manual_runs if isinstance(manual_runs, list) else []):
-            continue
-        reserve_report(candidate, canonical_report, now=now, pending_path=PENDING_REPORTS)
+        existing_lock = _pending_lock(key)
+        # Keep the canonical URL forever; other URLs from the elected source
+        # are retained with the existing ignored-candidate audit disposition.
+        for candidate in [elected, *(item for item in eligible if item is not elected
+                                      and report_source_name(item) == report_source_name(elected))]:
+            if existing_lock and source_evidence(candidate)["url"] == existing_lock.get("normalized_url"):
+                continue
+            reservation = special_reservation(report, candidate, observation)
+            if not report_already_published(reservation, status, publication_registry, manual_runs):
+                reserve_report(candidate, reservation, now=now, pending_path=PENDING_REPORTS)
 
     combined_primary_dates = {
         str(row.get("date_local")) for row in pending_seed_rows
@@ -771,6 +883,10 @@ def run_simone(massy_board: dict[str, Any] | None = None) -> dict[str, Any]:
 
 
     for report in expected_special:
+        key = report["report_key"]
+        if key in retired_keys:
+            skipped.append({**report, "decision": "skip", "reason": OWNER_RETIRED_STATUS})
+            continue
         if report_already_published(report, status, publication_registry, manual_runs):
             item = {**report, 'decision': 'skip', 'reason': 'already_published'}
             special_already.append(item); skipped.append(item)
@@ -778,12 +894,18 @@ def run_simone(massy_board: dict[str, Any] | None = None) -> dict[str, Any]:
         locked = _pending_lock(str(report.get("report_key") or ""))
         if locked:
             locked_candidate = _pending_candidate(locked)
-            if candidate_matches_special_report(locked_candidate, report, legacy_lock=True)[0]:
+            if (source_evidence(locked_candidate)["url"] not in conflicting_urls and
+                    valid_pending_special(locked_candidate, report, reconciled_by_key)):
                 chosen, reason = locked_candidate, "canonical_source_locked"
             else:
                 chosen, reason = None, "invalid_canonical_identity"
         else:
-            chosen, reason = choose_special_report_candidate(report_candidates, report, now=now)
+            observation = reconciled_by_key.get(key)
+            if observation and observation["decision"] != "calendar_confirmed":
+                chosen = choose_report_source(observation["sources"], report["date"], now)
+                reason = "canonical_results_match" if chosen else "waiting_for_canonical_results_source"
+            else:
+                chosen, reason = choose_special_report_candidate(special_candidates, report, now=now)
         if not chosen:
             item = {**report, "decision": "missing", "reason": reason}
             special_missing.append(item)
@@ -804,7 +926,8 @@ def run_simone(massy_board: dict[str, Any] | None = None) -> dict[str, Any]:
             item.update({"decision": "skip", "reason": "already_published"})
             special_already.append(item); skipped.append(item)
             continue
-        reserve_report(chosen, {"report_key": report.get("report_key"), "report_id": report.get("night_key"), "night_key": report.get("night_key"), "event_identity": report.get("event_name"), "event_name": report.get("event_name"), "canonical_identity": f"{chosen.get('source')}_results", "event_type": report.get("event_type"), "report_type": "special_event", "aliases": report.get("aliases") or [], "date_local": report.get("date"), "publish_after": "06:30", "category": report.get("category_hint")}, now=now, pending_path=PENDING_REPORTS)
+        reserve_report(chosen, special_reservation(report, chosen, reconciled_by_key.get(key)),
+                       now=now, pending_path=PENDING_REPORTS)
         special_ready.append(item)
         ready.append(item)
 
@@ -812,18 +935,28 @@ def run_simone(massy_board: dict[str, Any] | None = None) -> dict[str, Any]:
     # feed no longer contains its URL.
     pending_state = load_json(PENDING_REPORTS, {"reports": []})
     pending_rows = pending_state.get("reports", []) if isinstance(pending_state, dict) else []
+    recovered_keys = set()
     for pending_row in pending_rows:
         if not isinstance(pending_row, dict) or pending_row.get("status") in TERMINAL_PENDING_STATUSES:
             continue
         key = str(pending_row.get("report_key") or "")
+        if (cutoff and key.startswith("special_event_")
+                and str(pending_row.get("date_local") or "") < cutoff):
+            continue
         weekly_cfg = next((x for x in reports if isinstance(x, dict) and str(x.get("id")) == str(pending_row.get("report_id"))), None)
-        special_expected_row = next((x for x in expected_special if str(x.get("report_key")) == key), None)
+        special_expected_row = special_schedule.get(key)
         candidate = _pending_candidate(pending_row)
-        valid = candidate_matches_report(candidate, weekly_cfg, str(pending_row.get("date_local") or ""), legacy_lock=True, registry=special_cfg) if weekly_cfg else bool(special_expected_row and candidate_matches_special_report(candidate, special_expected_row, legacy_lock=True)[0])
-        if not valid and (weekly_cfg or special_expected_row):
+        valid = candidate_matches_report(candidate, weekly_cfg, str(pending_row.get("date_local") or ""), legacy_lock=True, registry=special_cfg) if weekly_cfg else valid_pending_special(candidate, special_expected_row, reconciled_by_key)
+        if source_evidence(candidate)["url"] in conflicting_urls and not weekly_cfg:
+            valid = False
+        if valid and pending_row.get("calendar_evidence") and pending_row.get("status") == "invalid_canonical_identity":
+            pending_row["status"] = "waiting_publish_after"
+            pending_row["identity_reason"] = "reconciliation_restored"
+            recovered_keys.add(key)
+        if not valid and (weekly_cfg or special_expected_row or pending_row.get("report_type") == "special_event"):
             pending_row["status"] = "invalid_canonical_identity"
             pending_row["identity_reason"] = "invalid_canonical_identity"
-            if pending_row.get("canonical_source_locked") is True:
+            if pending_row.get("canonical_source_locked") is True and not pending_row.get("calendar_evidence"):
                 pending_row["canonical_source_locked"] = False
         elif valid and pending_row.get("canonical_source_locked") is not True:
             pending_row["status"] = "later_canonical_candidate_ignored"
@@ -831,9 +964,12 @@ def run_simone(massy_board: dict[str, Any] | None = None) -> dict[str, Any]:
     for row in pending_rows:
         if not isinstance(row, dict) or row.get("status") in TERMINAL_PENDING_STATUSES | {"invalid_canonical_identity", "later_canonical_candidate_ignored"}:
             continue
+        if (cutoff and str(row.get("report_key") or "").startswith("special_event_")
+                and str(row.get("date_local") or "") < cutoff):
+            continue
         report = {**row, "source_url": row.get("source_url"), "url": row.get("source_url"), "source_title": row.get("source_title"), "report_id": row.get("report_id") or row.get("night_key"), "categories": row.get("categories") or [x for x in ["Editoriali", row.get("category")] if x], "counts_as_news": False, "decision": "ready_for_bob_or_v92", "reason": "pending_queue_replay"}
         weekly_cfg = next((x for x in reports if isinstance(x, dict) and str(x.get("id")) == str(row.get("report_id"))), None)
-        special_expected = next((x for x in expected_special if str(x.get("report_key")) == str(row.get("report_key"))), None)
+        special_expected = special_schedule.get(str(row.get("report_key")))
         if weekly_cfg:
             report["title"] = combined_aew_title(weekly_cfg, str(row.get("date_local") or ""), report)
             report["report_type"] = "weekly"
@@ -854,7 +990,7 @@ def run_simone(massy_board: dict[str, Any] | None = None) -> dict[str, Any]:
         if not pending_due(row, now):
             row["status"] = "waiting_publish_after"; waiting.append({**report, "decision": "waiting", "reason": "waiting_publish_after"})
             continue
-        valid_pending = candidate_matches_report(report, weekly_cfg, str(row.get("date_local") or ""), legacy_lock=True, registry=special_cfg) if weekly_cfg else bool(special_expected and candidate_matches_special_report(report, special_expected, legacy_lock=True)[0])
+        valid_pending = candidate_matches_report(report, weekly_cfg, str(row.get("date_local") or ""), legacy_lock=True, registry=special_cfg) if weekly_cfg else valid_pending_special(report, special_expected, reconciled_by_key)
         if not valid_pending:
             row["status"] = "invalid_canonical_identity"
             skipped.append({**report, "decision": "skip", "reason": "invalid_canonical_identity"})
@@ -880,6 +1016,21 @@ def run_simone(massy_board: dict[str, Any] | None = None) -> dict[str, Any]:
     special_ready = [item for item in special_ready if str(item.get("report_key") or "") in ready_keys]
     waiting = list({f"{x.get('report_key')}:{x.get('reason')}": x for x in waiting}.values())
 
+    reconciliation = {
+        "activation_date": cutoff,
+        "observations": observations + stale_diagnostics,
+        "metrics": {
+            "expected": len(expected_special),
+            "detected": current_observations,
+            "reconciled": len(reconciled_by_key),
+            "dynamic_validated": sum(row["decision"] == "dynamic_validated" for row in observations),
+            "conflicts": sum(row["decision"] in {"calendar_date_conflict", "ambiguous_event_identity"}
+                             for row in observations),
+            "reservations_recovered": len(recovered_keys),
+            "published": len(special_already),
+            "missing": len(special_missing),
+        },
+    }
     result = {
         "agent": "Simone",
         "version": SIMONE_VERSION,
@@ -901,6 +1052,7 @@ def run_simone(massy_board: dict[str, Any] | None = None) -> dict[str, Any]:
         "special_already_published": special_already,
         "special_blocked": special_blocked,
         "effective_registry": registry_diagnostics,
+        "calendar_reconciliation": reconciliation,
         "handoff": {
             "ready": len(ready),
             "waiting": len(waiting),
@@ -916,6 +1068,7 @@ def run_simone(massy_board: dict[str, Any] | None = None) -> dict[str, Any]:
         },
     }
     expected_artifact = {"generated_at": result["generated_at"], "expected_special_events": expected_special, "special_ready": special_ready, "special_missing": special_missing, "special_already_published": special_already, "special_blocked": special_blocked}
+    expected_artifact["calendar_reconciliation"] = reconciliation
     write_json(SIMONE_EXPECTED_EVENTS_FILE, expected_artifact)
     write_json(ARTIFACT_EXPECTED_EVENTS_FILE, expected_artifact)
     write_json(ARTIFACT_SIMONE_FILE, result)

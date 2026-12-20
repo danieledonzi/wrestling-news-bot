@@ -1,0 +1,266 @@
+"""Validate dated special-event reports independently of Massy's routing metadata."""
+from __future__ import annotations
+
+import re
+from collections import defaultdict
+from datetime import date, timedelta
+from zoneinfo import ZoneInfo
+from urllib.parse import unquote, urlsplit
+
+from modules.simone_report_integrity import (
+    TRUSTED_PROMOTIONS,
+    _load,
+    _parse_timestamp,
+    _slug,
+    candidate_date_evidence,
+    is_canonical_report_source,
+    matches_weekly_result_identity,
+    normalize_url,
+    report_source_name,
+    special_event_report_identity,
+    REPORTS_CONFIG,
+)
+
+CONFIRMED = {"active", "confirmed"}
+VALIDATED_DECISIONS = {"calendar_confirmed", "editorial_date", "dynamic_validated"}
+RESULT_HEADLINE = re.compile(
+    r"^(?P<name>.+?)\s+(?P<marker>live results|results|risultati)\b"
+    r"(?P<tail>(?:\s*[,|:–—()\-]\s*|\s+).*)?$", re.I,
+)
+RESULT_TAIL = re.compile(r"^(?:(?:and\s+)?highlights\b|(?:and\s+)?key moments\b|\d|"
+                         r"january|february|march|april|may|june|july|august|september|"
+                         r"october|november|december)", re.I)
+SPECIAL_TYPE = re.compile(r"\b(?:ppv|ple|pay.per.view|premium live event)\b", re.I)
+MULTI_NIGHT = re.compile(r"\b(?:night|part)\s+(?:[1-9]|one|two|three)\b", re.I)
+WEEKLY_BRAND = re.compile(r"\b(?:raw|smackdown|nxt|dynamite|collision|rampage|impact)\b", re.I)
+OUT_OF_SCOPE = re.compile(r"\b(?:kickoff|pre.show|zero hour|countdown|dark match|ratings|poll|"
+                          r"reaction|backstage|review|recap|rumou?r|spoilers?)\b", re.I)
+
+
+def event_name_key(value):
+    return _slug(str(value or "").replace("'", "").replace("’", ""))
+
+
+def event_aliases(event):
+    return {event_name_key(alias).removesuffix("_results")
+            for alias in [event.get("event_name"), *(event.get("aliases") or [])]
+            if event_name_key(alias)}
+
+
+def source_evidence(candidate):
+    """Only original headline, article URL and source timestamps are retained."""
+    url = str(candidate.get("url") or candidate.get("source_url") or "")
+    return {
+        "url": normalize_url(url) if url else "",
+        "title": str(candidate.get("source_title") or candidate.get("title") or ""),
+        **{field: candidate[field] for field in ("source", "published", "published_at", "updated")
+           if candidate.get(field)},
+    }
+
+
+def special_observation(candidate):
+    if not is_canonical_report_source(candidate):
+        return None
+    evidence = source_evidence(candidate)
+    match = RESULT_HEADLINE.fullmatch(evidence["title"].strip())
+    if not match:
+        return None
+    name = match["name"].strip(" –—-:|")
+    tail = (match["tail"] or "").strip(" ,|:–—()-")
+    if OUT_OF_SCOPE.search(name) or (tail and not RESULT_TAIL.match(tail)):
+        return None
+    return evidence, name
+
+
+def _known_events(name, events):
+    key = re.sub(r"_20\d{2}$", "", event_name_key(SPECIAL_TYPE.sub("", name)))
+    return [event for event in events
+            if key in event_aliases(event)
+            or key.removeprefix(event_name_key(event.get("promotion")) + "_") in event_aliases(event)
+            or any(key in event_aliases(night) for night in event.get("nights", []) if isinstance(night, dict))
+            or (MULTI_NIGHT.search(name) and
+                event_name_key(MULTI_NIGHT.sub("", name)) in event_aliases(event))]
+
+
+def reconciliation_hint(candidate, registry):
+    observation = special_observation(candidate)
+    if not observation:
+        return None
+    _, name = observation
+    if _known_events(name, [row for row in registry.get("events", []) if isinstance(row, dict)]):
+        return name
+    # Require explicit event-type evidence or a full date even to route an unknown
+    # headline into reconciliation. The admission decision still needs two feeds.
+    if _unknown_name(name) and (SPECIAL_TYPE.search(name) or re.search(r"\b20\d{2}\b", observation[0]["title"])):
+        return name
+    return None
+
+
+def _unknown_name(name):
+    promotion, _, remainder = name.partition(" ")
+    if promotion.upper() not in TRUSTED_PROMOTIONS:
+        return None
+    event_name = SPECIAL_TYPE.sub("", remainder).strip(" –—-:|()")
+    if (len(event_name_key(event_name)) < 5 or WEEKLY_BRAND.search(event_name)
+            or MULTI_NIGHT.search(event_name)):
+        return None
+    return promotion.upper(), event_name
+
+
+def _source_observed_date(source):
+    stamp = _parse_timestamp(str(source.get("published") or source.get("published_at") or ""))
+    if stamp and stamp.tzinfo is not None:
+        return stamp.astimezone(ZoneInfo("Europe/Rome")).date().isoformat()
+    return None
+
+
+def evaluate_candidate(candidate, registry, reference, weekly_reports):
+    observation = special_observation(candidate)
+    if not observation:
+        return None
+    evidence, name = observation
+    raw_events = registry.get("events", [])
+    events = [event for event in raw_events if isinstance(event, dict)]
+    matches = _known_events(name, events)
+    if len(matches) > 1:
+        return {"source": evidence, "event_name": name, "decision": "ambiguous_event_identity",
+                "observed_date": _source_observed_date(evidence)}
+    event = matches[0] if matches else None
+    if not event and any(matches_weekly_result_identity(name + " Results", weekly)
+                         for weekly in weekly_reports if isinstance(weekly, dict)):
+        return None
+    unknown = _unknown_name(name) if not event else None
+    if not event and not unknown:
+        return None
+    # Extract from the headline and normalized article slug, never the timestamp.
+    slug = unquote(urlsplit(evidence["url"]).path.rstrip("/").rsplit("/", 1)[-1])
+    date_reference = {"title": evidence["title"] + " " + re.sub(r"[-_]+", " ", slug), "url": evidence["url"]}
+    dates = candidate_date_evidence(date_reference, reference.isoformat())["explicit_content_dates"]
+    if len(dates) != 1:
+        # Preserve the existing scheduled-event grammar, including documented
+        # date evidence from the source timestamp for a confirmed single show.
+        if not dates and event and event.get("status") in CONFIRMED:
+            matched, _ = special_event_report_identity(evidence, {"events": [event]})
+            if matched:
+                return {**matched, "source": evidence, "date": matched["date_local"],
+                        "decision": "calendar_confirmed"}
+        return {"source": evidence, "event_name": name, "decision": "unverified_source_date",
+                "event_key": event.get("key") if event else None,
+                "observed_date": _source_observed_date(evidence)}
+    try:
+        event_date = date.fromisoformat(next(iter(dates)))
+    except ValueError:
+        return None
+    promotion, event_name = (event.get("promotion"), event.get("event_name")) if event else unknown
+    key = event.get("key") if event else f"{promotion.lower()}_{event_name_key(event_name)}_{event_date.year}"
+    row = {"event_key": key, "event_name": event_name, "promotion": promotion,
+           "date": event_date.isoformat(), "source": evidence,
+           "explicit_special_type": bool(SPECIAL_TYPE.search(name))}
+    if not key or promotion not in TRUSTED_PROMOTIONS:
+        return None
+    if not event:
+        return {**row, "decision": "uncorroborated_event"}
+    status = str(event.get("status") or "").lower()
+    policy = str(event.get("coverage_policy") or "").lower()
+    nights = [night for night in event.get("nights", []) if isinstance(night, dict)]
+    if (status not in CONFIRMED | {"expected"} or
+            any(word in policy for word in ("skip", "exclude", "disabled", "manual_only", "no_report"))):
+        return {**row, "decision": "calendar_excluded"}
+    if nights:
+        same_date = [night for night in nights if night.get("date_local") == row["date"]]
+        if len(same_date) == 1 and same_date[0].get("enabled", True) and same_date[0].get("night_key"):
+            night_key = same_date[0]["night_key"]
+            numbered_night = MULTI_NIGHT.search(name)
+            if numbered_night:
+                label = numbered_night[0].split()[-1].lower()
+                ordinal = {"one": "1", "two": "2", "three": "3"}.get(label, label)
+                if not str(night_key).endswith("_night_" + ordinal):
+                    return {**row, "decision": "calendar_date_conflict"}
+            return {**row, "night_key": night_key, "decision": "calendar_confirmed"}
+        return {**row, "decision": "calendar_excluded" if same_date else "calendar_date_conflict"}
+    if MULTI_NIGHT.search(name) or policy.startswith("multi_night"):
+        return {**row, "decision": "unverified_night"}
+    return {**row, "night_key": f"{key}_main", "decision": "editorial_date"}
+
+
+def reconcile_candidates(candidates, registry, reference, *, cutoff=None, pending=()):
+    """Project validated sources onto the existing report queue, without changing the calendar."""
+    weekly = _load(REPORTS_CONFIG, {"reports": []}).get("reports", [])
+    persisted = []
+    previous_by_url = {}
+    recovered_calendar = list(registry.get("events", []))
+    for reservation in pending:
+        if not isinstance(reservation, dict) or reservation.get("status") == "retired_owner_no_recovery":
+            continue
+        proof = reservation.get("calendar_evidence")
+        if not isinstance(proof, dict) or proof.get("version") != 1:
+            continue
+        locked_url = source_evidence(reservation)["url"]
+        if locked_url:
+            previous_by_url[locked_url] = reservation
+        original = proof.get("known_event")
+        if (isinstance(original, dict) and original.get("key")
+                and not any(isinstance(event, dict) and (
+                    event.get("key") == original["key"] or (
+                        event.get("promotion") == original.get("promotion")
+                        and event_aliases(event) & event_aliases(original)))
+                    for event in recovered_calendar)):
+            recovered_calendar.append(original)
+    registry = {**registry, "events": recovered_calendar}
+    for row in pending:
+        proof = row.get("calendar_evidence") if isinstance(row, dict) and row.get("status") != "retired_owner_no_recovery" else None
+        if not isinstance(proof, dict) or proof.get("version") != 1:
+            continue
+        persisted.extend(source for source in proof.get("sources", []) if isinstance(source, dict))
+    groups = defaultdict(list)
+    observations = []
+    seen = set()
+    for candidate in [*candidates, *persisted]:
+        if not isinstance(candidate, dict):
+            continue
+        row = evaluate_candidate(candidate, registry, reference, weekly)
+        if not row:
+            continue
+        day = row.get("date")
+        observed_day = day or row.get("observed_date")
+        if observed_day and (observed_day > reference.isoformat() or observed_day < (reference - timedelta(days=4)).isoformat()
+                    or cutoff and observed_day < cutoff):
+            continue
+        source_url = row["source"]["url"]
+        if not source_url or source_url in seen:
+            continue
+        seen.add(source_url)
+        if row.get("event_key") and day:
+            groups[(row["event_key"], day)].append(row)
+        else:
+            observations.append(row)
+    dates_by_event = defaultdict(set)
+    for (event_key, day), rows in groups.items():
+        if any(row["decision"] in {"editorial_date", "uncorroborated_event"} for row in rows):
+            dates_by_event[event_key].add(day)
+    for (event_key, day), rows in groups.items():
+        result = rows[0]
+        if all(row["decision"] == "uncorroborated_event" for row in rows):
+            if (len({report_source_name(row["source"]) for row in rows}) >= 2
+                    and any(row["explicit_special_type"] for row in rows)):
+                result = {**result, "decision": "dynamic_validated", "night_key": f"{event_key}_main"}
+        if len(dates_by_event[event_key]) > 1:
+            result = {**result, "decision": "calendar_date_conflict"}
+            result.pop("night_key", None)
+        night = result.get("night_key")
+        scheduled_night = night
+        for row in rows:
+            previous = previous_by_url.get(row["source"]["url"])
+            if (night and previous and previous.get("date_local") == day
+                    and previous.get("promotion") == result["promotion"]
+                    and previous.get("night_key")
+                    and not re.search(r"_night_\d+$", str(night))):
+                night = previous["night_key"]
+                result = {**result, "night_key": night, "event_key": previous.get("event_key") or event_key}
+                break
+        if night and scheduled_night != night:
+            result = {**result, "calendar_report_key": f"special_event_{scheduled_night}_{day.replace('-', '_')}"}
+        sources = [row["source"] for row in rows]
+        observations.append({**result, "sources": sources, **(
+            {"report_key": f"special_event_{night}_{day.replace('-', '_')}"} if night else {})})
+    return observations

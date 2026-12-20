@@ -1,0 +1,234 @@
+from datetime import datetime
+import json
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from agents import massy, simone
+from modules.report_assurance import PREFIX, coverage, notification_delta
+from modules.event_calendar_reconciliation import reconcile_candidates
+
+
+ROME = ZoneInfo("Europe/Rome")
+DAY = "2026-12-19"
+KEY = "special_event_aew_worlds_end_2026_main_2026_12_19"
+RINGSIDE = {
+    "source": "ringsidenews",
+    "title": "AEW Worlds End Results, Highlights and Key Moments for December 19, 2026",
+    "url": "https://www.ringsidenews.com/aew-worlds-end-results-highlights-key-moments-december-19-2026",
+    "published": "Sat, 19 Dec 2026 23:01:00 +0000",
+}
+EVENT = {
+    "key": "aew_worlds_end_2026", "promotion": "AEW", "event_type": "PPV",
+    "event_name": "Worlds End", "aliases": ["AEW Worlds End", "World's End"],
+    "status": "expected", "coverage_policy": "await_manual_confirmation", "nights": [],
+}
+NIGHT = {"night_key": "aew_worlds_end_2026_main", "date_local": DAY, "enabled": True}
+
+
+def clock(hour, minute=0):
+    return datetime(2026, 12, 20, hour, minute, tzinfo=ROME)
+
+
+def fallback(source):
+    return {**RINGSIDE, "source": source, "url": f"https://www.{source}.com/aew-worlds-end-results-2026-12-19"}
+
+
+@pytest.fixture
+def newsroom(tmp_path, monkeypatch):
+    state = {"now": clock(0, 11), "calendar": {"events": [EVENT]}}
+    for field in ("PENDING_REPORTS", "REPORTS_CONFIG", "REPORT_STATUS_FILE", "SIMONE_REPORT_HISTORY_FILE",
+                  "REPORT_REGISTRY_FILE", "MANUAL_RUNS_FILE", "SIMONE_EXPECTED_EVENTS_FILE",
+                  "ARTIFACT_EXPECTED_EVENTS_FILE", "SIMONE_DECISIONS_FILE", "ARTIFACT_SIMONE_FILE",
+                  "CALENDAR_ACTIVATION_FILE"):
+        monkeypatch.setattr(simone, field, tmp_path / (field.lower() + ".json"))
+    monkeypatch.setattr(simone, "local_now", lambda: state["now"])
+    monkeypatch.setattr(simone, "load_effective_registry", lambda: (state["calendar"], {}))
+    simone.write_json(simone.CALENDAR_ACTIVATION_FILE, {"first_event_date": DAY})
+    return state
+
+
+def run(*sources):
+    return simone.run_simone({"report_candidates": list(sources)})
+
+
+def pending():
+    return json.loads(simone.PENDING_REPORTS.read_text())["reports"]
+
+
+def test_worlds_end_replays_after_restart_without_feed_or_calendar(newsroom):
+    first = run(RINGSIDE)
+    assert not first["ready_reports"]
+    assert pending()[0]["report_key"] == KEY
+    assert pending()[0]["calendar_evidence"]["date_authority"] == "editorial_date"
+    assert pending()[0]["canonical_source_locked"]
+    newsroom["calendar"] = {"events": []}
+    newsroom["now"] = clock(6, 29)
+    assert not run()["ready_reports"]
+    newsroom["now"] = clock(6, 30)
+    second = run()
+    assert [row["report_key"] for row in second["ready_reports"]] == [KEY]
+    assert second["ready_reports"][0]["source_url"] == RINGSIDE["url"]
+
+
+def test_later_confirmation_and_published_worlds_end(newsroom):
+    run(RINGSIDE)
+    newsroom["calendar"] = {"events": [{**EVENT, "status": "confirmed", "nights": [NIGHT]}]}
+    newsroom["now"] = clock(7)
+    assert [row["report_key"] for row in run()["ready_reports"]] == [KEY]
+    simone.write_json(simone.SIMONE_REPORT_HISTORY_FILE, {KEY: {
+        "report_key": KEY, "event_key": EVENT["key"], "night_key": NIGHT["night_key"],
+        "source_url": RINGSIDE["url"], "source_title": RINGSIDE["title"], "wp_post_id": 17482,
+        "report_completion": {"version": "totem-r01-completion-v1", "report_key": KEY, "date": DAY},
+    }})
+    result = run(fallback("wrestleview"), RINGSIDE)
+    assert not result["ready_reports"]
+    assert result["special_already_published"][0]["report_key"] == KEY
+
+
+def test_confirmed_coverage_goes_from_missing_to_ready(newsroom):
+    newsroom["calendar"] = {"events": [{**EVENT, "status": "confirmed", "nights": [NIGHT]}]}
+    newsroom["now"] = clock(7)
+    assert run()["special_missing"][0]["report_key"] == KEY
+    assert run(RINGSIDE)["special_ready"][0]["report_key"] == KEY
+
+
+@pytest.mark.parametrize("calendar_status,day,decision", [
+    ("confirmed", "2026-12-18", "calendar_date_conflict"),
+    ("cancelled", DAY, "calendar_excluded"),
+    ("postponed", DAY, "calendar_excluded"),
+])
+def test_conflicting_update_preserves_lock_without_publication(newsroom, calendar_status, day, decision):
+    run(RINGSIDE)
+    newsroom["now"] = clock(9)
+    newsroom["calendar"] = {"events": [{**EVENT, "status": calendar_status,
+                                       "nights": [{**NIGHT, "date_local": day}]}]}
+    result = run(fallback("wrestleview"))
+    assert not result["ready_reports"]
+    assert pending()[0]["canonical_source_locked"]
+    assert decision in {row["decision"] for row in result["calendar_reconciliation"]["observations"]}
+    newsroom["calendar"] = {"events": [EVENT]}
+    assert run()["ready_reports"][0]["source_url"] == RINGSIDE["url"]
+
+
+def test_two_independent_reporting_sources_and_calendar_alias_adoption(newsroom):
+    newsroom["calendar"] = {"events": []}
+    new = {**RINGSIDE, "title": "AEW Winter Storm PPV Results December 19, 2026",
+           "url": "https://www.ringsidenews.com/aew-winter-storm-ppv-results-2026-12-19"}
+    second = {**fallback("wrestleview"), "title": "AEW Winter Storm Results December 19, 2026",
+              "url": "https://www.wrestleview.com/aew-winter-storm-results-2026-12-19"}
+    assert not run(new)["ready_reports"]
+    assert not pending()
+    result = run(new, second)
+    assert result["calendar_reconciliation"]["metrics"]["dynamic_validated"] == 1
+    key = pending()[0]["report_key"]
+    newsroom["calendar"] = {"events": [{**EVENT, "key": "aew_canonical_storm_2026",
+        "event_name": "Winter Storm", "aliases": ["Winter Storm PPV"], "status": "confirmed",
+        "nights": [{**NIGHT, "night_key": "aew_canonical_storm_2026_main"}]}]}
+    newsroom["now"] = clock(9)
+    result = run()
+    assert [row["report_key"] for row in result["ready_reports"]] == [key]
+    assert len(pending()) == 1
+
+
+def test_source_deadlines_and_existing_source_lock(newsroom):
+    newsroom["now"] = clock(8, 29)
+    assert not run(fallback("wrestlinginc"), fallback("wrestleview"))["ready_reports"]
+    assert not pending()
+    newsroom["now"] = clock(8, 30)
+    assert run(fallback("wrestlinginc"), fallback("wrestleview"))["ready_reports"][0]["source"] == "wrestleview"
+    newsroom["now"] = clock(9)
+    assert run(RINGSIDE)["ready_reports"][0]["source"] == "wrestleview"
+
+
+def test_multinight_uses_distinct_nights_and_dates(newsroom):
+    event = {**EVENT, "status": "confirmed", "nights": [
+        {**NIGHT, "night_key": "aew_worlds_end_2026_night_1", "date_local": "2026-12-18",
+         "aliases": ["AEW Worlds End Night 1"]},
+        {**NIGHT, "night_key": "aew_worlds_end_2026_night_2", "aliases": ["AEW Worlds End Night 2"]},
+    ]}
+    rows = reconcile_candidates([
+        {**RINGSIDE, "title": "AEW Worlds End Night 1 Results December 18, 2026",
+         "url": "https://www.ringsidenews.com/aew-worlds-end-night-1-results-2026-12-18"},
+        {**RINGSIDE, "title": "AEW Worlds End Night 2 Results December 19, 2026"},
+    ], {"events": [event]}, clock(9).date())
+    assert {row["night_key"] for row in rows} == {
+        "aew_worlds_end_2026_night_1", "aew_worlds_end_2026_night_2",
+    }
+
+
+def test_massys_routing_rejects_news_and_preserves_weekly():
+    news = {**RINGSIDE, "title": "What AEW Worlds End Results Mean For Darby Allin",
+            "url": "https://www.ringsidenews.com/what-worlds-end-results-mean"}
+    weekly = {**RINGSIDE, "title": "AEW Dynamite and Collision Results December 19, 2026",
+              "url": "https://www.ringsidenews.com/aew-dynamite-and-collision-results-2026-12-19"}
+    assert massy.report_hint(dict(RINGSIDE), {"events": [EVENT]})[1] == "special_event_reconciliation_candidate"
+    assert not reconcile_candidates([news, weekly], {"events": [EVENT]}, clock(9).date())
+    assert simone.combined_aew_results(weekly)
+
+
+def test_cutoff_and_owner_retirement(newsroom):
+    simone.write_json(simone.CALENDAR_ACTIVATION_FILE, {"first_event_date": "2026-12-20"})
+    newsroom["now"] = clock(9)
+    assert not run(RINGSIDE)["ready_reports"]
+    assert not pending()
+    simone.write_json(simone.CALENDAR_ACTIVATION_FILE, {"first_event_date": DAY})
+    simone.write_json(simone.PENDING_REPORTS, {"reports": [{
+        "report_key": KEY, "report_type": "special_event", "date_local": DAY,
+        "status": simone.OWNER_RETIRED_STATUS, "source_url": RINGSIDE["url"],
+    }]})
+    assert not run(RINGSIDE)["ready_reports"]
+    assert pending()[0]["status"] == simone.OWNER_RETIRED_STATUS
+
+
+def test_watchdog_due_notifications_and_publication_resolution():
+    snapshot = {"calendar_reconciliation": {"activation_date": DAY},
+                "expected_special_events": [{"report_key": KEY, "event_name": "Worlds End", "date": DAY}]}
+    key = PREFIX + KEY
+    def check(at, history=None, reservation=None, latest=None):
+        return coverage(snapshot, {"reports": [reservation] if reservation else []}, history or {},
+                        {}, latest or {}, {}, at)[KEY]
+    assert check(clock(8, 59))["status"] == "attesa legittima"
+    assert check(clock(9))["status"] == "fonte assente"
+    assert not check(clock(9, 59))["alert"]
+    assert check(clock(10))["alert"]
+    assert check(clock(10), reservation={"report_key": KEY, "status": "invalid_canonical_identity",
+                                         "source_url": RINGSIDE["url"]})["status"] == "fonte trovata, identità da verificare"
+    assert check(clock(10), latest={"results": [{"report_key": KEY, "status": "wp_not_ready"}]})["status"] == "errore infrastrutturale"
+    assert check(clock(10), latest={"results": [{"report_key": KEY, "status": "deferred_model_contract"}]})["status"] == "report bloccato dal publisher"
+    assert notification_delta({key: "absent"}, {}, None, clock(10)) == ({key}, set(), False)
+    assert notification_delta({key: "absent"}, {key: "absent"}, clock(10), clock(17)) == (set(), set(), False)
+    assert not check(clock(10, 5), {KEY: {"wp_post_id": 17482}})["alert"]
+    assert notification_delta({}, {key: "absent"}, clock(10), clock(10, 5)) == (set(), {key}, False)
+
+
+def test_published_night_one_does_not_close_night_two():
+    report = {"event_key": "wwe_two_nights_2026", "night_key": "wwe_two_nights_2026_night_2",
+              "report_key": "special_event_wwe_two_nights_2026_night_2_2026_12_19", "date": DAY}
+    previous = {"event_key": report["event_key"], "night_key": "wwe_two_nights_2026_night_1",
+                "source_url": "https://www.ringsidenews.com/wwe-two-nights-night-one-results",
+                "status": "published", "wp_post_id": 17000}
+    assert not simone.report_already_published(report, {}, {"items": [previous]}, [])
+
+
+def test_wrong_night_designation_does_not_match_another_night():
+    event = {**EVENT, "status": "confirmed", "nights": [
+        {**NIGHT, "night_key": "aew_worlds_end_2026_night_1", "date_local": "2026-12-18",
+         "aliases": ["AEW Worlds End Night 1"]},
+        {**NIGHT, "night_key": "aew_worlds_end_2026_night_2", "aliases": ["AEW Worlds End Night 2"]},
+    ]}
+    rows = reconcile_candidates([
+        {**RINGSIDE, "title": "AEW Worlds End Night 1 Results December 19, 2026"},
+    ], {"events": [event]}, clock(9).date())
+    assert rows[0]["decision"] == "calendar_date_conflict"
+
+
+def test_calendar_refresh_cannot_revive_cancelled_event():
+    from modules.simone_report_integrity import build_effective_registry
+
+    calendar, diagnostics = build_effective_registry({"events": [{**EVENT, "status": "cancelled"}]}, [
+        {"promotion": "AEW", "event_name": "Worlds End", "dates": [DAY]},
+    ])
+    assert calendar["events"][0]["status"] == "cancelled"
+    assert diagnostics["skipped"][0]["reason"] == "curated_event_suspended"

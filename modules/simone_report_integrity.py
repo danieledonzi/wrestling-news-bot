@@ -22,6 +22,7 @@ EFFECTIVE_REGISTRY = ROOT / "state" / "newsroom" / "special_events_effective.jso
 PENDING_REPORTS = ROOT / "state" / "newsroom" / "simone_pending_reports.json"
 SCHEDULE_REPORT_DIR = ROOT / "reports"
 SCHEDULE_RUNTIME_DIR = ROOT / "state" / "newsroom" / "special_events_schedule_runtime"
+SUSPENDED_EVENT_STATUSES = {"cancelled", "canceled", "postponed", "excluded", "retired", "disabled"}
 TRUSTED_PROMOTIONS = {"WWE", "AEW", "TNA", "ROH", "AAA"}
 CANONICAL_REPORT_SOURCE = "ringsidenews"
 FALLBACK_REPORT_SOURCE = "wrestleview"
@@ -227,6 +228,9 @@ def build_effective_registry(seed: dict[str, Any], proposals: Iterable[dict[str,
         target = exact or (possible[0] if possible else None)
         if target is None:
             events.append(event); by_key[event["key"]] = event
+        elif str(target.get("status") or "").lower() in SUSPENDED_EVENT_STATUSES:
+            diagnostics["skipped"].append({"key": target.get("key"), "reason": "curated_event_suspended"})
+            continue
         else:
             # Never delete curated fields; runtime confirmation/date information may advance them.
             target.update({k: v for k, v in event.items() if v is not None and k in {"status", "nights", "venue", "location", "source", "last_verified_at_utc"}})
@@ -311,6 +315,10 @@ def load_effective_registry(now: datetime | None = None) -> tuple[dict[str, Any]
             curated = seed_events.get(str(event.get("key") or ""))
             if not isinstance(curated, dict):
                 continue
+            if (str(curated.get("status") or "").lower() in SUSPENDED_EVENT_STATUSES
+                    and event.get("status") != curated["status"]):
+                event.update(status=curated["status"], nights=copy.deepcopy(curated.get("nights", [])))
+                changed = True
             for field, value in curated.items():
                 if field in runtime_owned or value is None or field in event:
                     continue
