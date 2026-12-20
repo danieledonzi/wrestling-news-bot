@@ -209,6 +209,11 @@ def evaluate_candidate(candidate, registry, reference, weekly_reports, *, reserv
         promotion_hint = name.partition(" ")[0].upper()
         promotion_matches = [row for row in matches if row.get("promotion") == promotion_hint]
         matches = promotion_matches or matches
+    if reserved:
+        bound = [row for row in matches if row.get("key") == reserved.get("event_key")
+                 and (row.get("nights") or _coverage_excluded(row))]
+        if bound:
+            matches = bound
     if not matches and any(matches_weekly_result_identity(name + " Results", weekly)
                            for weekly in weekly_reports if isinstance(weekly, dict)):
         return None
@@ -244,10 +249,17 @@ def evaluate_candidate(candidate, registry, reference, weekly_reports, *, reserv
             isinstance(night, dict) and night.get("date_local") == event_date.isoformat()
             for night in row.get("nights", [])
         )]
-        if len(dated_matches) != 1:
+        reserved_matches = [
+            row for row in matches if reserved and row.get("key") == reserved.get("event_key")
+            and event_date.isoformat() == reserved.get("date_local")
+        ]
+        if len(reserved_matches) == 1 and (not dated_matches or reserved_matches[0] in dated_matches):
+            matches = reserved_matches
+        elif len(dated_matches) == 1:
+            matches = dated_matches
+        else:
             return {"source": evidence, "event_name": name, "decision": "ambiguous_event_identity",
                     "date": event_date.isoformat(), "observed_date": _source_observed_date(evidence)}
-        matches = dated_matches
     event = matches[0] if matches else None
     promotion, event_name = (event.get("promotion"), event.get("event_name")) if event else unknown
     key = event.get("key") if event else f"{promotion.lower()}_{event_name_key(event_name)}_{event_date.year}"
@@ -312,11 +324,17 @@ def reconcile_candidates(candidates, registry, reference, *, cutoff=None, pendin
                     if isinstance(source, dict) and source.get("url"):
                         reserved_identity_by_url.setdefault(source["url"], reservation)
         original = proof.get("known_event")
-        if (isinstance(original, dict) and original.get("key")
+        day = reservation.get("date_local")
+        if (locked_url and reservation.get("canonical_source_locked") is True
+                and day and (reference - timedelta(days=4)).isoformat() <= day <= reference.isoformat()
+                and (not cutoff or day >= cutoff)
+                and isinstance(original, dict) and original.get("key")
                 and not any(isinstance(event, dict) and (
                     event.get("key") == original["key"] or (
                         event.get("promotion") == original.get("promotion")
-                        and event_aliases(event) & event_aliases(original)))
+                        and event_aliases(event) & event_aliases(original)
+                        and any(isinstance(night, dict) and night.get("date_local") == day
+                                for night in event.get("nights", []))))
                     for event in recovered_calendar)):
             recovered_calendar.append(original)
     registry = {**registry, "events": recovered_calendar}
@@ -387,7 +405,12 @@ def reconcile_candidates(candidates, registry, reference, *, cutoff=None, pendin
             report_key = f"special_event_{night}_{day.replace('-', '_')}"
             result = {**result, "report_key": report_key}
             eligible_coverage[(event_key, day)].add(report_key)
-        observations.append({**result, "sources": sources})
+        source_authorities = {row["source"]["url"]: row.get("calendar_provenance") or result["decision"]
+                              for row in rows}
+        confirmed_nights = {row["source"]["url"]: row["confirmed_night"]
+                            for row in rows if row.get("confirmed_night")}
+        observations.append({**result, "sources": sources, "source_authorities": source_authorities,
+                             "confirmed_nights_by_source": confirmed_nights})
     for observation in observations:
         keys = eligible_coverage.get((observation.get("event_key"), observation.get("date")), set())
         if not observation.get("report_key") and len(keys) == 1:
@@ -402,10 +425,8 @@ def reconcile_candidates(candidates, registry, reference, *, cutoff=None, pendin
             continue
         key = row["report_key"]
         current = by_report.get(key)
-        authority = row.get("calendar_provenance") or row["decision"]
-        source_authorities = {source["url"]: authority for source in row["sources"]}
         if current is None:
-            by_report[key] = {**row, "source_authorities": source_authorities}
+            by_report[key] = row
             continue
         preferred = row if row["decision"] == "calendar_confirmed" and (
             current["decision"] != "calendar_confirmed" or row.get("calendar_provenance") == "current"
@@ -413,7 +434,8 @@ def reconcile_candidates(candidates, registry, reference, *, cutoff=None, pendin
         by_report[key] = {
             **preferred,
             "sources": [*current["sources"], *row["sources"]],
-            "source_authorities": {**current["source_authorities"], **source_authorities},
+            "source_authorities": {**current["source_authorities"], **row["source_authorities"]},
+            "confirmed_nights_by_source": {**current["confirmed_nights_by_source"], **row["confirmed_nights_by_source"]},
         }
         calendar_key = current.get("calendar_report_key") or row.get("calendar_report_key")
         if calendar_key:

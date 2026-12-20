@@ -471,3 +471,34 @@ def test_mixed_date_evidence_retains_locked_source_after_calendar_omission(newsr
     assert len(validated) == 1
     assert validated[0]["source_authorities"] == {primary["url"]: "archived", secondary["url"]: "editorial_date"}
     assert run()["ready_reports"][0]["source_url"] == primary["url"]
+
+
+def test_mixed_initial_scan_preserves_elected_source_timestamp_proof(newsroom):
+    event = {**EVENT, "status": "confirmed", "nights": [NIGHT]}
+    primary = {**RINGSIDE, "title": "AEW Worlds End Results",
+               "url": "https://www.ringsidenews.com/aew-worlds-end-results"}
+    secondary = {**RINGSIDE, "source": "wrestleview",
+                 "url": "https://www.wrestleview.com/aew-worlds-end-results-december-19-2026"}
+    newsroom["calendar"] = {"events": [event]}
+    run(secondary, primary)
+    assert pending()[0]["source_url"] == primary["url"]
+    assert pending()[0]["calendar_evidence"]["confirmed_night"]["nights"][0]["date_local"] == DAY
+    newsroom["calendar"] = {"events": []}
+    newsroom["now"] = clock(7)
+    assert run()["ready_reports"][0]["source_url"] == primary["url"]
+
+
+def test_omitted_edition_replays_with_another_edition_sharing_alias(newsroom):
+    first = {"key": "wwe_snme_december_19", "event_name": "Saturday Night's Main Event",
+             "promotion": "WWE", "aliases": ["SNME"], "status": "confirmed",
+             "nights": [{"night_key": "wwe_snme_december_19_main", "date_local": DAY}]}
+    second = {**first, "key": "wwe_snme_january_02",
+              "nights": [{"night_key": "wwe_snme_january_02_main", "date_local": "2027-01-02"}]}
+    newsroom["calendar"] = {"events": [first, second]}
+    article = {**RINGSIDE, "title": "WWE SNME Results December 19, 2026",
+               "url": "https://www.ringsidenews.com/wwe-snme-results-2026-12-19"}
+    run(article)
+    key = pending()[0]["report_key"]
+    newsroom["calendar"] = {"events": [second]}
+    newsroom["now"] = clock(7)
+    assert [row["report_key"] for row in run()["ready_reports"]] == [key]

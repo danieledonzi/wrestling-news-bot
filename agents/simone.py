@@ -637,7 +637,9 @@ def special_reservation(report, candidate, observation):
         evidence = {"version": 1, "sources": observation["sources"],
                     "date_authority": observation["decision"]}
         prior = candidate.get("calendar_evidence") or {}
-        confirmed_night = prior.get("confirmed_night") or observation.get("confirmed_night")
+        confirmed_night = prior.get("confirmed_night") or observation.get("confirmed_nights_by_source", {}).get(
+            source_evidence(candidate)["url"],
+        )
         if confirmed_night:
             evidence["confirmed_night"] = confirmed_night
         if observation["decision"] in {"editorial_date", "calendar_confirmed"}:
