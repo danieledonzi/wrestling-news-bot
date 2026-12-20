@@ -114,7 +114,39 @@ def _source_observed_date(source):
     return None
 
 
-def evaluate_candidate(candidate, registry, reference, weekly_reports):
+def _explicit_dates(evidence, reference, events, reserved_day):
+    def parse(anchor):
+        return candidate_date_evidence(evidence, anchor)["explicit_content_dates"]
+
+    if reserved_day:
+        return parse(reserved_day)
+    # A confirmed calendar night supplies the year for an otherwise yearless
+    # headline. An explicitly written year is still checked by the parser.
+    scheduled = {night.get("date_local") for event in events for night in event.get("nights", [])
+                 if isinstance(night, dict) and night.get("date_local")}
+    matching = {day for day in scheduled if parse(day) == {day}}
+    if matching:
+        return matching
+    current = parse(reference.isoformat())
+    earliest = reference - timedelta(days=4)
+    if earliest.year != reference.year and not any(earliest.isoformat() <= day <= reference.isoformat()
+                                                    for day in current):
+        previous = parse(earliest.isoformat())
+        if len(previous) == 1 and all(earliest.isoformat() <= day <= reference.isoformat() for day in previous):
+            return previous
+    return current
+
+
+def _numbered_night_matches(name, night_key):
+    numbered = MULTI_NIGHT.search(name)
+    if not numbered:
+        return True
+    label = numbered[0].split()[-1].lower()
+    ordinal = {"one": "1", "two": "2", "three": "3"}.get(label, label)
+    return str(night_key).endswith("_night_" + ordinal)
+
+
+def evaluate_candidate(candidate, registry, reference, weekly_reports, *, reserved=None):
     observation = special_observation(candidate)
     if not observation:
         return None
@@ -135,7 +167,7 @@ def evaluate_candidate(candidate, registry, reference, weekly_reports):
     # Extract from the headline and normalized article slug, never the timestamp.
     slug = unquote(urlsplit(evidence["url"]).path.rstrip("/").rsplit("/", 1)[-1])
     date_reference = {"title": evidence["title"] + " " + re.sub(r"[-_]+", " ", slug), "url": evidence["url"]}
-    dates = candidate_date_evidence(date_reference, reference.isoformat())["explicit_content_dates"]
+    dates = _explicit_dates(date_reference, reference, matches, (reserved or {}).get("date_local"))
     if len(dates) != 1:
         # Keep the existing confirmed-calendar identity check when it can
         # validate the original source timestamp and choose a single night.
@@ -171,27 +203,37 @@ def evaluate_candidate(candidate, registry, reference, weekly_reports):
         return None
     if not event:
         return {**row, "decision": "uncorroborated_event"}
+    row.update(aliases=[alias for alias in (event.get("aliases") or []) if isinstance(alias, str)],
+               event_type=event.get("event_type"), category_hint=event.get("category_hint"))
     status = str(event.get("status") or "").lower()
     policy = str(event.get("coverage_policy") or "").lower()
     nights = [night for night in event.get("nights", []) if isinstance(night, dict)]
     if (status not in CONFIRMED | {"expected"} or
             any(word in policy for word in ("skip", "exclude", "disabled", "manual_only", "no_report"))):
         return {**row, "decision": "calendar_excluded"}
+    reserved_night = (reserved or {}).get("night_key")
+    locked_night_evidence = (
+        reserved_night and (reserved or {}).get("event_key") == row["event_key"]
+        and (reserved or {}).get("date_local") == row["date"]
+        and _numbered_night_matches(name, reserved_night)
+    )
     if nights:
         same_date = [night for night in nights if night.get("date_local") == row["date"]]
         if len(same_date) == 1 and same_date[0].get("enabled", True) and same_date[0].get("night_key"):
             night_key = same_date[0]["night_key"]
-            numbered_night = MULTI_NIGHT.search(name)
-            if numbered_night:
-                label = numbered_night[0].split()[-1].lower()
-                ordinal = {"one": "1", "two": "2", "three": "3"}.get(label, label)
-                if not str(night_key).endswith("_night_" + ordinal):
-                    return {**row, "decision": "calendar_date_conflict"}
+            if not _numbered_night_matches(name, night_key):
+                return {**row, "decision": "calendar_date_conflict"}
             return {**row, "night_key": night_key,
                     "decision": "calendar_confirmed" if status in CONFIRMED else "editorial_date"}
         if len(same_date) > 1:
             return {**row, "decision": "ambiguous_event_identity"}
+        if (not same_date and locked_night_evidence and re.search(r"_night_\d+$", reserved_night)
+                and all(re.search(r"_night_\d+$", str(night.get("night_key") or ""))
+                        and night["night_key"] != reserved_night for night in nights)):
+            return {**row, "night_key": reserved_night, "decision": "editorial_date"}
         return {**row, "decision": "calendar_excluded" if same_date else "calendar_date_conflict"}
+    if locked_night_evidence:
+        return {**row, "night_key": reserved_night, "decision": "editorial_date"}
     if MULTI_NIGHT.search(name) or policy.startswith("multi_night"):
         return {**row, "decision": "unverified_night"}
     return {**row, "night_key": f"{key}_main", "decision": "editorial_date"}
@@ -202,6 +244,7 @@ def reconcile_candidates(candidates, registry, reference, *, cutoff=None, pendin
     weekly = _load(REPORTS_CONFIG, {"reports": []}).get("reports", [])
     persisted = []
     previous_by_url = {}
+    reserved_identity_by_url = {}
     recovered_calendar = list(registry.get("events", []))
     for reservation in pending:
         if not isinstance(reservation, dict) or reservation.get("status") == "retired_owner_no_recovery":
@@ -210,8 +253,12 @@ def reconcile_candidates(candidates, registry, reference, *, cutoff=None, pendin
         if not isinstance(proof, dict) or proof.get("version") != 1:
             continue
         locked_url = source_evidence(reservation)["url"]
-        if locked_url:
+        if locked_url and reservation.get("canonical_source_locked") is True:
             previous_by_url[locked_url] = reservation
+            if reservation.get("date_local"):
+                for source in proof.get("sources", []):
+                    if isinstance(source, dict) and source.get("url"):
+                        reserved_identity_by_url.setdefault(source["url"], reservation)
         original = proof.get("known_event")
         if (isinstance(original, dict) and original.get("key")
                 and not any(isinstance(event, dict) and (
@@ -235,7 +282,9 @@ def reconcile_candidates(candidates, registry, reference, *, cutoff=None, pendin
     for candidate in [*locked_sources, *candidates, *persisted]:
         if not isinstance(candidate, dict):
             continue
-        row = evaluate_candidate(candidate, registry, reference, weekly)
+        original_url = source_evidence(candidate)["url"]
+        row = evaluate_candidate(candidate, registry, reference, weekly,
+                                 reserved=reserved_identity_by_url.get(original_url))
         if not row:
             continue
         day = row.get("date")
@@ -253,17 +302,19 @@ def reconcile_candidates(candidates, registry, reference, *, cutoff=None, pendin
         else:
             observations.append(row)
     dates_by_event = defaultdict(set)
-    for event_key, day, decision, _night in groups:
-        if decision in {"editorial_date", "uncorroborated_event"}:
+    for event_key, day, decision, night_key in groups:
+        if decision in {"editorial_date", "uncorroborated_event"} and not re.search(r"_night_\d+$", night_key or ""):
             dates_by_event[event_key].add(day)
     eligible_coverage = defaultdict(set)
-    for (event_key, day, decision, _night), rows in groups.items():
+    for (event_key, day, decision, night_key), rows in groups.items():
         result = rows[0]
         if decision == "uncorroborated_event":
             if (len({report_source_name(row["source"]) for row in rows}) >= 2
                     and any(row["explicit_special_type"] for row in rows)):
                 result = {**result, "decision": "dynamic_validated", "night_key": f"{event_key}_main"}
-        if len(dates_by_event[event_key]) > 1:
+        if (len(dates_by_event[event_key]) > 1
+                and decision in {"editorial_date", "uncorroborated_event"}
+                and not re.search(r"_night_\d+$", night_key or "")):
             result = {**result, "decision": "calendar_date_conflict"}
             result.pop("night_key", None)
         night = result.get("night_key")

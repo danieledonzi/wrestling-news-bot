@@ -605,12 +605,15 @@ def reconciled_report(observation: dict[str, Any]) -> dict[str, Any]:
     day = observation["date"]
     publish_date = next_calendar_date(day)
     name = special_display_name(observation)
-    category = "World" if observation["promotion"] == "AAA" else observation["promotion"]
+    category = observation.get("category_hint") or (
+        "World" if observation["promotion"] == "AAA" else observation["promotion"]
+    )
     return {
         **{field: observation[field] for field in ("report_key", "event_key", "night_key",
                                                     "event_name", "promotion", "date")},
         "title": f"{name} del {date_it(day)} - risultati e momenti salienti",
-        "aliases": [observation["event_name"]],
+        "aliases": sorted({observation["event_name"], *(observation.get("aliases") or [])}),
+        "event_type": observation.get("event_type"),
         "publish_after": "06:30",
         "publish_date_local": publish_date,
         "due_at_local": parse_local_event_time(publish_date, "06:30").isoformat(),
@@ -637,6 +640,7 @@ def special_reservation(report, candidate, observation):
             evidence["known_event"] = {
                 "key": report["event_key"], "event_name": report["event_name"],
                 "promotion": report["promotion"], "aliases": report["aliases"],
+                "event_type": report.get("event_type"), "category_hint": report.get("category_hint"),
                 "status": "expected", "nights": [],
             }
         elif prior.get("known_event"):

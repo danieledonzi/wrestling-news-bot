@@ -324,3 +324,49 @@ def test_curated_cancellation_overrides_stale_calendar_on_refresh_failure(tmp_pa
     assert diagnostic["refresh_status"] == "refresh_failed_using_prior_state"
     assert effective["events"][0]["status"] == "cancelled"
     assert json.loads(cached.read_text())["events"][0]["status"] == "cancelled"
+
+
+def test_undated_calendar_alias_persists_when_entry_disappears(newsroom):
+    event = {**EVENT, "key": "wwe_snme_december_19", "event_name": "Saturday Night's Main Event",
+             "promotion": "WWE", "aliases": ["SNME"]}
+    source = {**RINGSIDE, "title": "WWE SNME Results December 19, 2026",
+              "url": "https://www.ringsidenews.com/wwe-snme-results-2026-12-19"}
+    newsroom["calendar"] = {"events": [event]}
+    run(source)
+    assert "SNME" in pending()[0]["calendar_evidence"]["known_event"]["aliases"]
+    newsroom["calendar"] = {"events": []}
+    newsroom["now"] = clock(7)
+    assert run()["ready_reports"][0]["report_key"] == "special_event_wwe_snme_december_19_main_2026_12_19"
+
+
+@pytest.mark.parametrize("calendar_status", ["expected", "confirmed"])
+def test_yearless_locked_date_survives_new_year_and_calendar_loss(newsroom, calendar_status):
+    event = {**EVENT, "status": calendar_status,
+             "nights": [{**NIGHT, "date_local": "2026-12-31"}] if calendar_status == "confirmed" else []}
+    source = {**RINGSIDE, "title": "AEW Worlds End Results December 31",
+              "url": "https://www.ringsidenews.com/aew-worlds-end-results-december-31",
+              "published": "2026-12-31T22:30:00Z"}
+    newsroom["calendar"] = {"events": [event]}
+    newsroom["now"] = datetime(2026, 12, 31, 23, 45, tzinfo=ROME)
+    assert not run(source)["ready_reports"]
+    assert pending()[0]["date_local"] == "2026-12-31"
+    newsroom["calendar"] = {"events": []}
+    newsroom["now"] = datetime(2027, 1, 1, 7, 0, tzinfo=ROME)
+    assert run()["ready_reports"][0]["report_key"] == "special_event_aew_worlds_end_2026_main_2026_12_31"
+
+
+def test_locked_multinight_report_survives_partial_calendar_refresh(newsroom):
+    first = {**NIGHT, "night_key": "aew_worlds_end_2026_night_1", "date_local": "2026-12-18",
+             "aliases": ["AEW Worlds End Night 1"]}
+    second = {**NIGHT, "night_key": "aew_worlds_end_2026_night_2",
+              "aliases": ["AEW Worlds End Night 2"]}
+    event = {**EVENT, "status": "confirmed", "nights": [first, second]}
+    newsroom["calendar"] = {"events": [event]}
+    run({**RINGSIDE, "title": "AEW Worlds End Night 2 Results December 19, 2026"})
+    key = "special_event_aew_worlds_end_2026_night_2_2026_12_19"
+    assert pending()[0]["report_key"] == key
+    newsroom["calendar"] = {"events": [{**event, "nights": [first]}]}
+    newsroom["now"] = clock(7)
+    assert run()["ready_reports"][0]["report_key"] == key
+    newsroom["calendar"] = {"events": []}
+    assert run()["ready_reports"][0]["report_key"] == key
