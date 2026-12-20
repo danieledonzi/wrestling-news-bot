@@ -392,4 +392,30 @@ def reconcile_candidates(candidates, registry, reference, *, cutoff=None, pendin
         keys = eligible_coverage.get((observation.get("event_key"), observation.get("date")), set())
         if not observation.get("report_key") and len(keys) == 1:
             observation["related_report_key"] = next(iter(keys))
-    return observations
+    # Different validation paths can establish the same night. Keep all eligible
+    # URLs together and retain their individual date authorities for audit.
+    by_report = {}
+    diagnostics = []
+    for row in observations:
+        if row["decision"] not in VALIDATED_DECISIONS:
+            diagnostics.append(row)
+            continue
+        key = row["report_key"]
+        current = by_report.get(key)
+        authority = row.get("calendar_provenance") or row["decision"]
+        source_authorities = {source["url"]: authority for source in row["sources"]}
+        if current is None:
+            by_report[key] = {**row, "source_authorities": source_authorities}
+            continue
+        preferred = row if row["decision"] == "calendar_confirmed" and (
+            current["decision"] != "calendar_confirmed" or row.get("calendar_provenance") == "current"
+        ) else current
+        by_report[key] = {
+            **preferred,
+            "sources": [*current["sources"], *row["sources"]],
+            "source_authorities": {**current["source_authorities"], **source_authorities},
+        }
+        calendar_key = current.get("calendar_report_key") or row.get("calendar_report_key")
+        if calendar_key:
+            by_report[key]["calendar_report_key"] = calendar_key
+    return [*diagnostics, *by_report.values()]

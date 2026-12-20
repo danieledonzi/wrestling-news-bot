@@ -453,3 +453,21 @@ def test_timestamp_only_multinight_lock_survives_partial_calendar(newsroom):
     newsroom["calendar"] = {"events": [{**event, "nights": [first]}]}
     newsroom["now"] = clock(7)
     assert run()["ready_reports"][0]["report_key"] == key
+
+
+def test_mixed_date_evidence_retains_locked_source_after_calendar_omission(newsroom):
+    event = {**EVENT, "status": "confirmed", "nights": [NIGHT]}
+    primary = {**RINGSIDE, "title": "AEW Worlds End Results",
+               "url": "https://www.ringsidenews.com/aew-worlds-end-results"}
+    secondary = {**RINGSIDE, "source": "wrestleview",
+                 "url": "https://www.wrestleview.com/aew-worlds-end-results-december-19-2026"}
+    newsroom["calendar"] = {"events": [event]}
+    run(primary)
+    newsroom["calendar"] = {"events": []}
+    newsroom["now"] = clock(7)
+    result = run(secondary)
+    assert [(row["report_key"], row["source_url"]) for row in result["ready_reports"]] == [(KEY, primary["url"])]
+    validated = [row for row in result["calendar_reconciliation"]["observations"] if row.get("report_key") == KEY]
+    assert len(validated) == 1
+    assert validated[0]["source_authorities"] == {primary["url"]: "archived", secondary["url"]: "editorial_date"}
+    assert run()["ready_reports"][0]["source_url"] == primary["url"]
