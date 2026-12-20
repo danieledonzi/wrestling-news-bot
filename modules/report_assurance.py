@@ -29,26 +29,32 @@ def _source_incident_key(source_url):
     return None
 
 
-def closed_report_keys(history, publications, snapshot, pending, calendar=None):
+def closed_report_keys(history, publications, snapshot, pending, calendar=None, source_events=None):
     closed = _published_keys(history, publications, snapshot)
     pending_rows = [row for row in pending.get("reports", []) if isinstance(row, dict)]
     closed.update(row.get("report_key") for row in pending_rows if row.get("status") in {
         "retired_owner_no_recovery", "published", "already_published",
     })
+    excluded_events = set()
     for event in (calendar or {}).get("events", []):
         if str(event.get("status") or "").lower() not in INACTIVE:
             continue
+        if event.get("key"):
+            excluded_events.add(event["key"])
         for night in event.get("nights", []):
             if night.get("night_key") and night.get("date_local"):
                 closed.add(f"special_event_{night['night_key']}_{night['date_local'].replace('-', '_')}")
         closed.update(row.get("report_key")
                       for row in [*pending_rows, *snapshot.get("expected_special_events", [])]
                       if event.get("key") and row.get("event_key") == event["key"])
-    # A missing-date incident initially has only a source key. Once that
-    # source has a canonical identity, coverage is tracked under its report key.
+    closed.update(key for key, event in (source_events or {}).items() if event in excluded_events)
+    # A source-keyed incident closes once its identity is established or
+    # authoritative calendar evidence excludes its known event.
     reconciliation = snapshot.get("calendar_reconciliation") or {}
     for observation in reconciliation.get("observations", []):
-        if observation.get("report_key"):
+        if (observation.get("report_key") or observation.get("event_key") in excluded_events
+                or (observation.get("decision") == "calendar_excluded"
+                    and not observation.get("outside_current_feed"))):
             closed.update(_source_incident_key(source.get("url"))
                           for source in observation.get("sources", [observation.get("source") or {}]))
     closed.discard(None)
@@ -124,7 +130,7 @@ def coverage(snapshot, pending, history, publications, latest, calendar, now, *,
     outcomes = {row["report_key"]: row for row in latest.get("results", [])
                 if isinstance(row, dict) and row.get("report_key")}
     schedule = {row["report_key"]: row for row in snapshot.get("expected_special_events", [])}
-    closed_sources = closed_report_keys(history, publications, snapshot, pending)
+    closed_sources = closed_report_keys(history, publications, snapshot, pending, calendar)
     observations = {}
     for observation in reconciliation.get("observations", []):
         if observation.get("related_report_key"):
@@ -207,6 +213,7 @@ def coverage(snapshot, pending, history, publications, latest, calendar, now, *,
         else:
             outcome, component, action = _diagnosis(reserved, publisher, observed, infrastructure)
         output[key] = {
+            "event_key": event_key,
             "event": expected.get("event_name") or observed.get("event_name") or reserved.get("event_name") or key,
             "date": day or f"da confermare, fonte rilevata il {observed_day}",
             "status": outcome, "source": source, "reservation": state or "assente",

@@ -148,6 +148,7 @@ def main():
     except Exception:issues["massy_telemetry"]="Board Massy non leggibile"
     previous=old.get("notified",{})
     report_coverage={}
+    source_events=dict(old.get("report_source_events") or {})
     try:
         newsroom=ROOT/"state/newsroom"
         pending=read_json(newsroom/"simone_pending_reports.json")
@@ -171,7 +172,9 @@ def main():
             issues.update({PREFIX+key:alert_text(key,row)
                            for key,row in report_coverage.items() if row["alert"]})
         # A report dropping out of a bounded snapshot is not a resolution.
-        closed=closed_report_keys(history,publications,expected,pending,calendar)
+        source_events.update({key:row["event_key"] for key,row in report_coverage.items()
+                              if key.startswith("source:") and row["alert"] and row.get("event_key")})
+        closed=closed_report_keys(history,publications,expected,pending,calendar,source_events)
         issues.update(retained_report_issues(previous,report_coverage,closed))
     except Exception as e:
         issues["report_telemetry"]="Telemetria report non leggibile: "+type(e).__name__
@@ -183,7 +186,9 @@ def main():
                       "report_alerts_resolved":sum(key.startswith(PREFIX) for key in recovered)},
                      ensure_ascii=False),flush=True)
     if args.preview:return
-    data={**old,"wp_fail":wp_fail,"checked_at":t.isoformat(),"observed":issues}
+    source_events={key:event for key,event in source_events.items() if PREFIX+key in issues or PREFIX+key in previous}
+    data={**old,"wp_fail":wp_fail,"checked_at":t.isoformat(),"observed":issues,
+          "report_source_events":source_events}
     if new or recovered or repeat:
         subject="OWTV - ALERT operativo" if issues else "OWTV - RIPRISTINO operativo"
         body="Controllo watchdog "+t.isoformat()+"\n\n"
@@ -193,6 +198,7 @@ def main():
         body+="\nVerificare VPS, ledger Gemini e log newsroom. Nessuna chiamata AI eseguita dal watchdog."
         save(data) # preserve probe state even if SMTP fails; notified only on success
         send(subject,body)
-        data.update(notified=issues,last_sent=t.isoformat())
+        data.update(notified=issues,last_sent=t.isoformat(),
+                    report_source_events={key:event for key,event in source_events.items() if PREFIX+key in issues})
     save(data)
 if __name__=="__main__":main()

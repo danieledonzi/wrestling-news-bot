@@ -502,3 +502,22 @@ def test_omitted_edition_replays_with_another_edition_sharing_alias(newsroom):
     newsroom["calendar"] = {"events": [second]}
     newsroom["now"] = clock(7)
     assert [row["report_key"] for row in run()["ready_reports"]] == [key]
+
+
+def test_source_alert_closes_when_undated_event_is_excluded():
+    from modules.report_assurance import closed_report_keys, retained_report_issues
+
+    source_key = "source:ringsidenews.com/aew-worlds-end-results-highlights-key-moments-december-19-2026"
+    row = {"event_name": "Worlds End", "event_key": EVENT["key"], "observed_date": "2026-12-20",
+           "source": RINGSIDE, "decision": "unverified_source_date"}
+    snapshot = {"calendar_reconciliation": {"activation_date": DAY, "observations": [row]}}
+    waiting = coverage(snapshot, {}, {}, {}, {}, {"events": [EVENT]}, clock(10))
+    assert waiting[source_key]["alert"]
+    previous = {PREFIX + source_key: "fonte trovata, identità da verificare"}
+    row["decision"] = "calendar_excluded"
+    calendar = {"events": [{**EVENT, "status": "cancelled"}]}
+    assert coverage(snapshot, {}, {}, {}, {}, calendar, clock(10)) == {}
+    closed = closed_report_keys({}, {}, snapshot, {}, calendar)
+    assert not retained_report_issues(previous, {}, closed)
+    sources = {source_key: waiting[source_key]["event_key"]}
+    assert source_key in closed_report_keys({}, {}, {}, {}, calendar, sources)
