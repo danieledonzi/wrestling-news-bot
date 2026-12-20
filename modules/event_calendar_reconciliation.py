@@ -146,6 +146,57 @@ def _numbered_night_matches(name, night_key):
     return str(night_key).endswith("_night_" + ordinal)
 
 
+def _other_numbered_nights(nights, reserved_night, reserved_date):
+    return bool(isinstance(reserved_night, str) and re.search(r"_night_\d+$", reserved_night)
+                and nights and all(
+                    isinstance(night, dict) and re.search(r"_night_\d+$", str(night.get("night_key") or ""))
+                    and night["night_key"] != reserved_night and night.get("date_local") != reserved_date
+                    for night in nights
+                ))
+
+
+def _coverage_excluded(event):
+    status = str(event.get("status") or "").lower()
+    policy = str(event.get("coverage_policy") or "").lower()
+    return (status not in CONFIRMED | {"expected"}
+            or any(word in policy for word in ("skip", "exclude", "disabled", "manual_only", "no_report")))
+
+
+def _timestamp_calendar_match(evidence, matches, reserved):
+    matched, _ = special_event_report_identity(
+        evidence, {"events": [event for event in matches if not _coverage_excluded(event)]},
+    )
+    if matched and (not reserved or matched["date_local"] == reserved.get("date_local")):
+        event = next(row for row in matches if row.get("key") == matched["event_key"])
+        night = next(row for row in event.get("nights", []) if isinstance(row, dict)
+                     and row.get("night_key") == matched["night_key"] and row.get("date_local") == matched["date_local"])
+        archived = {**{field: event.get(field) for field in ("key", "promotion", "event_name", "aliases",
+                                                               "event_type", "timezone", "category_hint")},
+                    "status": "confirmed", "nights": [night]}
+        # A match that used the timestamp of a multi-night broadcast required
+        # the configured timezone. Carry it into the archived single night.
+        return matched, archived, "current"
+    if not reserved:
+        return None, None, None
+    archived = (reserved.get("calendar_evidence") or {}).get("confirmed_night")
+    if not isinstance(archived, dict) or archived.get("key") != reserved.get("event_key"):
+        return None, None, None
+    current = [event for event in matches if event.get("key") == archived["key"]]
+    if any(_coverage_excluded(event) or (
+            event.get("nights") and not _other_numbered_nights(
+                event["nights"], reserved.get("night_key"), reserved.get("date_local"),
+            )) for event in current):
+        return None, None, None
+    # A renamed event or a different matching edition may have authoritative
+    # schedule information. Do not mask it with archived evidence.
+    if matches and not current:
+        return None, None, None
+    matched, _ = special_event_report_identity(evidence, {"events": [archived]})
+    if matched and matched["report_key"] == reserved.get("report_key"):
+        return matched, archived, "archived"
+    return None, None, None
+
+
 def evaluate_candidate(candidate, registry, reference, weekly_reports, *, reserved=None):
     observation = special_observation(candidate)
     if not observation:
@@ -169,13 +220,17 @@ def evaluate_candidate(candidate, registry, reference, weekly_reports, *, reserv
     date_reference = {"title": evidence["title"] + " " + re.sub(r"[-_]+", " ", slug), "url": evidence["url"]}
     dates = _explicit_dates(date_reference, reference, matches, (reserved or {}).get("date_local"))
     if len(dates) != 1:
+        if len(matches) == 1 and _coverage_excluded(matches[0]):
+            return {"source": evidence, "event_name": name, "decision": "calendar_excluded",
+                    "event_key": matches[0].get("key"), "observed_date": _source_observed_date(evidence)}
         # Keep the existing confirmed-calendar identity check when it can
         # validate the original source timestamp and choose a single night.
-        if not dates and matches:
-            matched, _ = special_event_report_identity(evidence, {"events": matches})
+        if not dates:
+            matched, archived, provenance = _timestamp_calendar_match(evidence, matches, reserved)
             if matched:
                 return {**matched, "source": evidence, "date": matched["date_local"],
-                        "decision": "calendar_confirmed"}
+                        "decision": "calendar_confirmed", "confirmed_night": archived,
+                        "calendar_provenance": provenance}
         return {"source": evidence, "event_name": name,
                 "decision": "ambiguous_event_identity" if len(matches) > 1 else "unverified_source_date",
                 "event_key": matches[0].get("key") if len(matches) == 1 else None,
@@ -208,8 +263,7 @@ def evaluate_candidate(candidate, registry, reference, weekly_reports, *, reserv
     status = str(event.get("status") or "").lower()
     policy = str(event.get("coverage_policy") or "").lower()
     nights = [night for night in event.get("nights", []) if isinstance(night, dict)]
-    if (status not in CONFIRMED | {"expected"} or
-            any(word in policy for word in ("skip", "exclude", "disabled", "manual_only", "no_report"))):
+    if _coverage_excluded(event):
         return {**row, "decision": "calendar_excluded"}
     reserved_night = (reserved or {}).get("night_key")
     locked_night_evidence = (
@@ -227,9 +281,7 @@ def evaluate_candidate(candidate, registry, reference, weekly_reports, *, reserv
                     "decision": "calendar_confirmed" if status in CONFIRMED else "editorial_date"}
         if len(same_date) > 1:
             return {**row, "decision": "ambiguous_event_identity"}
-        if (not same_date and locked_night_evidence and re.search(r"_night_\d+$", reserved_night)
-                and all(re.search(r"_night_\d+$", str(night.get("night_key") or ""))
-                        and night["night_key"] != reserved_night for night in nights)):
+        if not same_date and locked_night_evidence and _other_numbered_nights(nights, reserved_night, row["date"]):
             return {**row, "night_key": reserved_night, "decision": "editorial_date"}
         return {**row, "decision": "calendar_excluded" if same_date else "calendar_date_conflict"}
     if locked_night_evidence:

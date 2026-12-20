@@ -144,6 +144,7 @@ def coverage(snapshot, pending, history, publications, latest, calendar, now, *,
     # A stale newsroom snapshot can omit an event entirely. Use the calendar
     # directly for confirmed obligations, sharing keys with the ordinary run.
     excluded = set()
+    calendar_deadlines = {}
     for event in calendar.get("events", []):
         event_key = event.get("key")
         status = str(event.get("status") or "").lower()
@@ -159,9 +160,9 @@ def coverage(snapshot, pending, history, publications, latest, calendar, now, *,
             key = f"special_event_{night_key}_{day.replace('-', '_')}"
             adopted = next((k for k, item in observations.items() if item.get("calendar_report_key") == key), key)
             if night.get("enabled", True):
-                schedule.setdefault(adopted, {**event, "date": day,
-                                              "publish_after": night.get("report_publish_after_local")
-                                              or calendar.get("default_report_publish_after_local")})
+                schedule.setdefault(adopted, {**event, "date": day})
+                calendar_deadlines[adopted] = {"publish_after": night.get("report_publish_after_local")
+                                               or calendar.get("default_report_publish_after_local")}
             else:
                 excluded.add(adopted)
     output = {}
@@ -182,7 +183,7 @@ def coverage(snapshot, pending, history, publications, latest, calendar, now, *,
                 or check.date() > now.date() + timedelta(days=1)):
             continue
         deadlines = []
-        for record in (expected, reserved):
+        for record in (expected, reserved, calendar_deadlines.get(key, {})):
             if not (record.get("publish_after") and day):
                 continue
             try:

@@ -414,3 +414,42 @@ def test_watchdog_respects_custom_locked_publication_deadline():
     outcome = coverage(snapshot, {"reports": [row]}, {}, {}, {}, {}, clock(10, 30))
     assert outcome[KEY]["status"] == "attesa legittima"
     assert not outcome[KEY]["alert"]
+
+
+def test_confirmed_timestamp_only_reservation_retains_night_evidence(newsroom):
+    event = {**EVENT, "status": "confirmed", "nights": [NIGHT]}
+    source = {**RINGSIDE, "title": "AEW Worlds End Results",
+              "url": "https://www.ringsidenews.com/aew-worlds-end-results"}
+    newsroom["calendar"] = {"events": [event]}
+    run(source)
+    assert pending()[0]["calendar_evidence"]["confirmed_night"]["nights"][0]["date_local"] == DAY
+    newsroom["calendar"] = {"events": []}
+    newsroom["now"] = clock(7)
+    assert run()["ready_reports"][0]["report_key"] == KEY
+
+
+def test_watchdog_uses_current_calendar_deadline_with_an_earlier_snapshot():
+    snapshot = {"calendar_reconciliation": {"activation_date": DAY},
+                "expected_special_events": [{"report_key": KEY, "date": DAY, "publish_after": "06:30"}]}
+    event = {**EVENT, "status": "confirmed",
+             "nights": [{**NIGHT, "report_publish_after_local": "11:00"}]}
+    outcome = coverage(snapshot, {}, {}, {}, {}, {"events": [event]}, clock(10, 30))
+    assert outcome[KEY]["status"] == "attesa legittima"
+    assert not outcome[KEY]["alert"]
+
+
+def test_timestamp_only_multinight_lock_survives_partial_calendar(newsroom):
+    first = {**NIGHT, "night_key": "aew_worlds_end_2026_night_1", "date_local": "2026-12-18",
+             "aliases": ["AEW Worlds End Night 1"]}
+    second = {**NIGHT, "night_key": "aew_worlds_end_2026_night_2",
+              "aliases": ["AEW Worlds End Night 2"]}
+    event = {**EVENT, "status": "confirmed", "timezone": "America/Chicago", "nights": [first, second]}
+    source = {**RINGSIDE, "title": "AEW Worlds End Night 2 Results",
+              "url": "https://www.ringsidenews.com/aew-worlds-end-night-2-results"}
+    newsroom["calendar"] = {"events": [event]}
+    run(source)
+    key = "special_event_aew_worlds_end_2026_night_2_2026_12_19"
+    assert pending()[0]["report_key"] == key
+    newsroom["calendar"] = {"events": [{**event, "nights": [first]}]}
+    newsroom["now"] = clock(7)
+    assert run()["ready_reports"][0]["report_key"] == key

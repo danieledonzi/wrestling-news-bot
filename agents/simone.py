@@ -619,7 +619,8 @@ def reconciled_report(observation: dict[str, Any]) -> dict[str, Any]:
         "due_at_local": parse_local_event_time(publish_date, "06:30").isoformat(),
         "category_hint": category,
         "report_type": "special_event",
-        "date_authority": observation["decision"],
+        "date_authority": ("prior_calendar_confirmation" if observation.get("calendar_provenance") == "archived"
+                           else observation["decision"]),
     }
 
 
@@ -636,6 +637,9 @@ def special_reservation(report, candidate, observation):
         evidence = {"version": 1, "sources": observation["sources"],
                     "date_authority": observation["decision"]}
         prior = candidate.get("calendar_evidence") or {}
+        confirmed_night = prior.get("confirmed_night") or observation.get("confirmed_night")
+        if confirmed_night:
+            evidence["confirmed_night"] = confirmed_night
         if observation["decision"] in {"editorial_date", "calendar_confirmed"}:
             evidence["known_event"] = {
                 "key": report["event_key"], "event_name": report["event_name"],
