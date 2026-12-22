@@ -52,9 +52,9 @@ class TestLearning(unittest.TestCase):
         o=obs(2);o["detail"]={"source_url":"https://example.test/a"}
         o["identity"]["before"]="Il segmento di Ospreay vale 15 punti"
         o["identity"]["after"]="Il segmento di Ospreay vale 15 punti"
-        src="A match ended. Ospreay won 15 points. The crowd was there."
+        src="A match ended. Ospreay won 15 points. The crowd was there. "+"The crowd cheered in the arena. "*8
         t={"wp_post_id":2,"source_url":"https://example.test/a",
-             "source_cleaned_full_text":src,"canonical_source_body":{"complete":True,"cleaned_full_text":src,"sha256":hashlib.sha256(src.encode()).hexdigest()}}
+             "source_cleaned_full_text":src,"canonical_source_body":{"complete":True,"schema":"owtv_canonical_source_body_v1","provenance":{"source_url":"https://example.test/a","extractor":"bob.extract_elements","body_complete":True},"coverage":{"extraction_finished":True},"cleaned_full_text":src,"sha256":hashlib.sha256(src.encode()).hexdigest()}}
         self.assertIn("Ospreay won",find_source_excerpt(o,t))
         t["source_url"]="https://example.test/b"
         self.assertIsNone(find_source_excerpt(o,t))

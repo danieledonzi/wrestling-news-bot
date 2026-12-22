@@ -14,6 +14,7 @@ ROOT=pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
 from modules.ekb_candidate_miner import mine,digest
 from modules.editorial_knowledge_store import Store,atomic_json
+from modules.ekb_auto_policy import valid_trace
 
 MODEL="gemini-3.1-flash-lite"
 MONTHLY=Decimal("4")
@@ -47,7 +48,7 @@ def transmission(case):
     return {k:clean(case.get(k)) for k in ("before","after","source_excerpt")}
 def find_source_excerpt(o,trace):
     i=o.get("identity",{});d=o.get("detail",{})
-    if not trace or trace.get("wp_post_id")!=i.get("post_id") or not d.get("source_url") or trace.get("source_url")!=d["source_url"]:
+    if not d.get("source_url") or not valid_trace(trace,i.get("post_id"),d["source_url"]):
         return None
     c=trace.get("canonical_source_body",{})
     source=trace.get("source_cleaned_full_text")
@@ -90,16 +91,16 @@ def traces_for(projection,ledger,directory):
         if post in unique:ambiguous.add(post)
         c=t.get("canonical_source_body",{})
         source=t.get("source_cleaned_full_text")
-        if isinstance(source,str) and source==c.get("cleaned_full_text"):
+        if valid_trace(t,post):
             unique[post]={"wp_post_id":post,"source_url":t.get("source_url"),
                 "source_cleaned_full_text":source,
-                "canonical_source_body":{"cleaned_full_text":source,"complete":c.get("complete"),"sha256":c.get("sha256")}}
+                "canonical_source_body":{**c,"cleaned_full_text":source}}
         else:unique[post]={}
     return {k:v for k,v in unique.items() if k not in ambiguous}
 def pair_excerpt(trace,post):
     # Source trace is historical, not proof of the final WP version. Only
     # complete, integrity-checked unique traces may supply the advisory input.
-    if not trace or trace.get("wp_post_id")!=post:return None
+    if not valid_trace(trace,post):return None
     c=trace.get("canonical_source_body",{})
     source=trace.get("source_cleaned_full_text")
     if c.get("complete") is not True or not isinstance(source,str) or c.get("cleaned_full_text")!=source:return None
@@ -173,7 +174,7 @@ def call_gemini(prompt,attempt_id):
         return parse(response.text)
     finally:
         record_gemini_attempt(response=response,model_requested=MODEL,operation_id=attempt_id,agent="EKB",phase="automatic_lesson_synthesis")
-def run(projection,ledger,state,prices,save,*,paid=False,provider=call_gemini,now=None,traces=None):
+def run(projection,ledger,state,prices,save,*,paid=False,provider=call_gemini,now=None,traces=None,validation_groups=None):
     now=now or month()
     if state.get("version")!=VERSION:raise ValueError("state_version")
     inventory=mine(projection,ledger)
@@ -208,7 +209,7 @@ def run(projection,ledger,state,prices,save,*,paid=False,provider=call_gemini,no
     n=0;blocked_prompt=0
     advisory={x["id"]:x for x in ledger}
     recurring={x["id"] for g in inventory["candidates"] for x in g["evidence"]}
-    queues={"new":[],"historical":[],"pair":[],"recurring":inventory["candidates"]}
+    queues={"new":[],"historical":[],"pair":[],"recurring":inventory["candidates"],"validation":validation_groups or []}
     dispositions=collections.Counter()
     pending_source=0;pending_noncorrection=0
     for oid,o in sorted(obs.items()):
@@ -242,14 +243,14 @@ def run(projection,ledger,state,prices,save,*,paid=False,provider=call_gemini,no
     # Persist exact attempt identity; interleave lanes to prevent backlog starvation.
     groups=[]
     for i in range(max(map(len,queues.values()))):
-        for lane in ("new","historical","pair","recurring"):
+        for lane in ("validation","new","historical","pair","recurring"):
             if i<len(queues[lane]):groups.append(queues[lane][i])
     for g in groups:
         ident=g["candidate_id"]
         # Key the paid attempt by the exact bounded transmitted payload, not
         # by unrelated additional group members. Source changes become eligible.
-        prompt,sample_ids=prompt_for(g,obs,traces)
-        if not prompt:
+        prompt,sample_ids=(g["validation_prompt"],[x["id"] for x in g["evidence"]]) if g.get("validation_prompt") else prompt_for(g,obs,traces)
+        if not prompt or len(prompt.encode())>MAX_INPUT_BYTES:
             blocked_prompt+=1;continue
         revision=hashlib.sha256(prompt.encode()).hexdigest()
         key=ident+":"+revision
@@ -265,7 +266,8 @@ def run(projection,ledger,state,prices,save,*,paid=False,provider=call_gemini,no
                        "candidate_id":ident,"evidence_ids":sample_ids,
                        "group_evidence_ids":sorted(x["id"] for x in g["evidence"]),
                        "prompt_sha256":revision,
-                       "runtime_authority":False,"agent":"Menzo" if g.get("pair_source_review") else "Bob"}
+                       "runtime_authority":False,"agent":"Menzo" if g.get("pair_source_review") else "Bob",
+                       "purpose":"safe_lexical_validation" if g.get("validation_prompt") else "lesson_synthesis"}
         save(state)  # reservation durable before dispatch; no retry on ambiguity
         cost+=amount;n+=1;seen.add((ident,revision))
         try:
@@ -276,7 +278,8 @@ def run(projection,ledger,state,prices,save,*,paid=False,provider=call_gemini,no
         save(state)
     inventory["learning_summary"]={"month_utc":now,"monthly_cap_usd":str(MONTHLY),
         "monthly_reserved_usd":str(cost),"new_attempts":n,
-        "proposed":sum(a.get("proposal",{}).get("status")=="proposed" for a in attempts.values()),
+        "proposed":sum(a.get("proposal",{}).get("status")=="proposed" and a.get("purpose")!="safe_lexical_validation" for a in attempts.values()),
+        "semantic_validation_attempts":sum(a.get("purpose")=="safe_lexical_validation" for a in attempts.values()),
         "attempt_status":dict(collections.Counter(a["status"] for a in attempts.values())),
         "pending_new_correction_without_source":pending_source,
         "blocked_prompt":blocked_prompt,
@@ -301,7 +304,7 @@ def materialize_proposals(store,state,save):
         len(kv[1].get("evidence_ids",[])),kv[0]))
     for key,attempt in ordered:
         result=attempt.get("proposal",{})
-        if attempt.get("status")!="completed" or result.get("status")!="proposed":
+        if attempt.get("purpose")=="safe_lexical_validation" or attempt.get("status")!="completed" or result.get("status")!="proposed":
             continue
         if attempt.get("ekb_proposal_id") or attempt.get("review_disposition") in {"rejected","covered_existing"}:continue
         # Revalidate provider data before writing even on restart.
@@ -371,18 +374,19 @@ def main(argv=None):
             atomic_json(marker,{"version":VERSION})
 
         traces=traces_for(projection,ledger,a.trace_root)
+        from modules.ekb_auto_policy import assess,publish,read_manifest,semantic_groups,apply_semantic_verification
+        audit_root=pathlib.Path("/home/opc/owtv-publication-review")
+        assessment=assess(projection,traces,audit_root)
+        validation_groups=semantic_groups(assessment,projection,traces)
         result=run(projection,ledger,state,load(ROOT/"config/gemini_pricing.json"),
             lambda s:atomic_json(state_path,s),paid=a.paid,
-            traces=traces)
+            traces=traces,validation_groups=validation_groups)
         if a.publish_proposals:
             with Store(a.store).locked() as store:
                 created=materialize_proposals(store,state,lambda s:atomic_json(state_path,s))
             result["learning_summary"]["canonical_proposals_materialized"]=created
-        from modules.ekb_auto_policy import assess,publish,read_manifest
-        # Independently verify snapshots; model-generated prose never grants
-        # automatic activation. Assessment also runs when authority is absent.
-        audit_root=pathlib.Path("/home/opc/owtv-publication-review")
-        assessment=assess(projection,traces,audit_root)
+        # Verify separate semantic decision; generated prose is never emitted.
+        assessment=apply_semantic_verification(assessment,validation_groups,state)
         atomic_json(root/"safe_assessment.json",assessment)
         authority=os.getenv("OWTV_EKB_AUTOMATIC_AUTHORITY_REF","").strip()
         if authority:
