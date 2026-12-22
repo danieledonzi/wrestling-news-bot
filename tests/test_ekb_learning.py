@@ -2,7 +2,7 @@ import unittest
 import hashlib
 import tempfile
 from pathlib import Path
-from scripts.ekb_learning import run,VERSION,parse,reserve,find_source_excerpt,materialize_proposals
+from scripts.ekb_learning import run,VERSION,parse,reserve,find_source_excerpt,materialize_proposals,prompt_for
 from decimal import Decimal
 P={"models":{"gemini-3.1-flash-lite":{"input_price_per_million":".25","output_price_per_million":"1.50"}}}
 def obs(p):
@@ -31,6 +31,11 @@ class TestLearning(unittest.TestCase):
         state={"version":VERSION,"attempts":{"old":{"month":"2027-01","reserved":"3.999","status":"started"}}}
         r=run(projection(),seed(),state,P,lambda x:None,paid=True,provider=lambda *_:self.fail("provider"),now="2027-01")
         self.assertEqual(r["learning_summary"]["new_attempts"],0)
+    def test_negative_reservation_cannot_create_headroom(self):
+        state={"version":VERSION,"attempts":{"old":{"month":"2027-01","reserved":"4","status":"started"},
+            "bad":{"month":"2027-01","reserved":"-1","status":"started"}}}
+        with self.assertRaises(ValueError):
+            run(projection(),seed(),state,P,lambda x:None,paid=True,provider=lambda *_:self.fail("provider"),now="2027-01")
     def test_failure_retained(self):
         state={"version":VERSION,"attempts":{}}
         def fail(*a):raise TimeoutError()
@@ -75,6 +80,33 @@ class TestLearning(unittest.TestCase):
                 del state["attempts"]["a"]["ekb_proposal_id"]
                 self.assertEqual(materialize_proposals(store,state,lambda *_:None),1)
                 self.assertEqual(len(store.state["proposals"]),1)
+                # One interrupted reserved revision must be recovered before a newer sorted key.
+                older=dict(state["attempts"]["a"]);older.pop("ekb_proposal_id",None)
+                older["ekb_reserved_record"]=dict(older["ekb_reserved_record"],revision=2)
+                newer=dict(older);newer.pop("ekb_reserved_record")
+                newer["proposal"]=dict(older["proposal"],principle="Newer contextual guidance")
+                state["attempts"]["z-old"]=older
+                state["attempts"]["0-new"]=newer
+                self.assertEqual(materialize_proposals(store,state,lambda *_:None),2)
+                self.assertEqual(len(store.state["proposals"]),3)
+    def test_prompt_revision_ignores_fourth_sample(self):
+        rows={str(i):obs(i) for i in range(1,5)}
+        group={"evidence":[{"id":str(i)} for i in range(1,4)]}
+        a,ids=prompt_for(group,rows)
+        group["evidence"].append({"id":"4"})
+        b,more=prompt_for(group,rows)
+        self.assertEqual((a,ids),(b,more))
+        rows["1"]["detail"]["source_excerpt"]="different context"
+        c,_=prompt_for(group,rows)
+        self.assertNotEqual(b,c)
+    def test_prompt_cap(self):
+        rows={str(i):obs(i) for i in range(1,4)}
+        for o in rows.values():
+            o["identity"]["before"]="a"*2100;o["identity"]["after"]="b"*2100
+            o["detail"]["source_excerpt"]="c"*2100
+        prompt,ids=prompt_for({"evidence":[{"id":str(i)} for i in range(1,4)]},rows)
+        self.assertLessEqual(len(prompt.encode()),10000)
+        self.assertEqual(len(ids),1)
     def test_parse_reject(self):
         with self.assertRaises(ValueError):parse('{"status":"active"}')
     def test_reserve_positive(self):
