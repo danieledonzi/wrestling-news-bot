@@ -37,6 +37,8 @@ class Context:
     approval_ref: str | None = None
     governance_sha256: str | None = None
     revoked_ids: tuple[str, ...] = ()
+    automatic_ids: tuple[str, ...] = ()
+    automatic_manifest_sha256: str | None = None
 
 
 class PreparedPrompt(str):
@@ -115,9 +117,30 @@ def select_context(consumer: str, blocks: list[dict[str, Any]]) -> Context:
             if len('\n'.join(trial).encode('utf-8')) > BUDGETS[consumer]:
                 skipped.append(entry['lesson_id']); continue
             lines = trial; selected.append(entry['lesson_id'])
-        return Context('\n'.join(lines), consumer, 'selected' if selected else ('revoked' if revoked else 'no_match'), 'bounded_selection',
+        auto=[]; auto_hash=None
+        authority=os.getenv('OWTV_EKB_AUTOMATIC_AUTHORITY_REF','').strip()
+        # The existing canonical release, control gate and byte cap remain
+        # authoritative. An absent/invalid overlay cannot suppress pinned lessons.
+        if consumer.startswith('bob_') and authority and controls and RELEASE_SHA256+':*' not in controls['revoked']:
+            try:
+                from modules.ekb_auto_policy import resolve_rule,matches,read_manifest
+                from modules.editorial_knowledge_store import store_path
+                manifest,auto_hash=read_manifest(store_path()/'safe_lessons.json',authority)
+                auto_lines=list(lines); auto_skipped=[]
+                for ident in manifest['active']:
+                    rule=resolve_rule(ident,manifest['assessment'][ident])
+                    if not matches(rule,source):continue
+                    trial=auto_lines+([HEADER] if not selected and not auto else [])+[rule['guidance']]
+                    if len('\n'.join(trial).encode('utf-8'))>BUDGETS[consumer]:
+                        auto_skipped.append(ident);continue
+                    auto_lines=trial;auto.append(ident)
+                lines=auto_lines;skipped.extend(auto_skipped)
+            except Exception:
+                # No partial automatic context on malformed receipt.
+                auto_hash=None;auto=[]
+        return Context('\n'.join(lines), consumer, 'selected' if selected or auto else ('revoked' if revoked else 'no_match'), 'bounded_selection',
                        tuple(selected), legacy_ids, RELEASE_SHA256, release['release_id'], tuple(skipped),
-                       os.environ['OWTV_EKB_APPROVAL_REF'].strip(), control_hash, tuple(revoked))
+                       os.environ['OWTV_EKB_APPROVAL_REF'].strip(), control_hash, tuple(revoked), tuple(auto), auto_hash)
     except Exception as exc:
         # No fallback source, no invented zero and no new provider invocation.
         reason = str(exc) if isinstance(exc, ValueError) and str(exc) in {
@@ -154,6 +177,7 @@ def record_dispatch(prompt: str, *, request: Any = None, attempt: Any = None, lo
                    'release_id': context.release_id, 'release_sha256': context.release_hash,
                    'governance_sha256': context.governance_sha256, 'revoked_ids': list(context.revoked_ids),
                    'approval_ref': context.approval_ref, 'lesson_ids': list(context.lesson_ids),
+                   'automatic_lesson_ids': list(context.automatic_ids), 'automatic_manifest_sha256': context.automatic_manifest_sha256,
                    'ecm_ids': list(context.ecm_ids), 'context_utf8_bytes': len(context.text.encode('utf-8')),
                    'context_sha256': hashlib.sha256(context.text.encode('utf-8')).hexdigest(),
                    'prompt_sha256': hashlib.sha256(prompt.encode('utf-8')).hexdigest(),
@@ -172,3 +196,4 @@ def record_dispatch(prompt: str, *, request: Any = None, attempt: Any = None, lo
                      result=json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(',', ':')))
     except Exception:
         pass
+
