@@ -19,7 +19,10 @@ A single sufficiently evidenced new correction can be reviewed; missing source
 or other feedback remain explicit backlog for subsequent source/pair adapter
 expansion rather than being misclassified. Candidate groups are hypotheses, not
 gold. Model proposals are persisted in learning_state.json, and the inventory
-reports status/counts. Raw sources are never in runtime guidance.
+reports status/counts. With explicit --publish-proposals the existing lifecycle
+receives proposed-only records with stable lesson IDs, revision and evidence IDs.
+No assessment, promotion, approval or runtime activation is automated.
+Raw sources are never in runtime guidance.
 
 Deployment: run targeted and full baseline-comparable tests on isolated worktree
 before merge; verify actual commit on VPS. Confirm historical ledger is private

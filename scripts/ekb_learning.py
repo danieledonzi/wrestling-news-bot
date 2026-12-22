@@ -196,6 +196,56 @@ def run(projection,ledger,state,prices,save,*,paid=False,provider=call_gemini,no
         "pending_new_other_feedback":pending_noncorrection,
         "runtime_authority":False}
     return inventory
+def materialize_proposals(store,state,save):
+    """Populate only the existing EKB lifecycle *proposed* state.
+    No review, promotion, release, approval or runtime authority is granted.
+    Reserve assignment before append; exact matching recovers interruptions.
+    """
+    from modules.editorial_knowledge_lifecycle import propose
+    assignments=state.setdefault("lesson_assignments",{})
+    used=set(assignments.values())
+    used.update(p["record"]["lesson_id"] for p in store.state["proposals"].values())
+    used.update(e["lesson_id"] for r in store.state["releases"].values() for e in r["entries"])
+    count=0
+    for key,attempt in sorted(state["attempts"].items()):
+        result=attempt.get("proposal",{})
+        if attempt.get("status")!="completed" or result.get("status")!="proposed":
+            continue
+        if attempt.get("ekb_proposal_id"):continue
+        # Revalidate provider data before writing even on restart.
+        result=parse(json.dumps(result))
+        evidence_ids=attempt["evidence_ids"]
+        if not evidence_ids or not all(i in store.state["observations"] for i in evidence_ids):
+            raise ValueError("proposal_evidence_missing")
+        ident=attempt["candidate_id"]
+        if ident not in assignments:
+            lesson=next(("EKB-B-%04d"%i for i in range(5000,10000) if "EKB-B-%04d"%i not in used),None)
+            if lesson is None:raise ValueError("lesson_id_space_exhausted")
+            assignments[ident]=lesson;used.add(lesson);save(state)
+        lesson=assignments[ident]
+        if "ekb_reserved_record" not in attempt:
+            revisions=[p["record"]["revision"] for p in store.state["proposals"].values()
+                       if p["record"]["lesson_id"]==lesson]
+            revisions += [e["revision"] for r in store.state["releases"].values()
+                          for e in r["entries"] if e["lesson_id"]==lesson]
+            attempt["ekb_reserved_record"]={"lesson_id":lesson,"revision":max(revisions,default=0)+1,
+                "principle":result["principle"],"scope":result["scope"],
+                "risk":"Model-advisory candidate: independent evidence and non-regression review required.",
+                "evidence_refs":evidence_ids,"counterexamples":[{"kind":"synthetic","text":result["counterexample"],
+                 "expected":"Do not apply this candidate outside its stated scope or exception."}],
+                "status":"proposed","agents":["Bob"],"domain":"translation",
+                "guidance":result["principle"],"exceptions":[result["exception"]]}
+            save(state)
+        record=attempt["ekb_reserved_record"]
+        pid=record["lesson_id"]+"@"+str(record["revision"])
+        old=store.state["proposals"].get(pid)
+        if old is not None:
+            if old["record"]!=record:raise ValueError("proposal_record_conflict")
+        else:
+            propose(store,record)
+        attempt["ekb_proposal_id"]=pid
+        save(state);count+=1
+    return count
 def main(argv=None):
     p=argparse.ArgumentParser()
     p.add_argument("--store",type=pathlib.Path,required=True)
@@ -203,6 +253,7 @@ def main(argv=None):
     p.add_argument("--learning-root",type=pathlib.Path,required=True)
     p.add_argument("--trace-root",type=pathlib.Path,default=ROOT/"artifacts/published_traces")
     p.add_argument("--paid",action="store_true")
+    p.add_argument("--publish-proposals",action="store_true")
     a=p.parse_args(argv)
     if a.paid and (os.getenv("OWTV_EKB_LEARNING_API_ENABLED")!="true" or not os.getenv("GEMINI_API_KEY")):
         raise RuntimeError("API explicit opt-in and key required")
@@ -229,6 +280,10 @@ def main(argv=None):
         result=run(projection,ledger,state,load(ROOT/"config/gemini_pricing.json"),
             lambda s:atomic_json(state_path,s),paid=a.paid,
             traces=traces_for(projection,ledger,a.trace_root))
+        if a.publish_proposals:
+            with Store(a.store).locked() as store:
+                created=materialize_proposals(store,state,lambda s:atomic_json(state_path,s))
+            result["learning_summary"]["canonical_proposals_materialized"]=created
         atomic_json(root/"inventory.json",result)
         print(json.dumps({**result["summary"],**result["learning_summary"]},sort_keys=True))
     finally:os.close(fd)

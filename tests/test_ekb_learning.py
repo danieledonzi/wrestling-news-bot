@@ -1,6 +1,8 @@
 import unittest
 import hashlib
-from scripts.ekb_learning import run,VERSION,parse,reserve,find_source_excerpt
+import tempfile
+from pathlib import Path
+from scripts.ekb_learning import run,VERSION,parse,reserve,find_source_excerpt,materialize_proposals
 from decimal import Decimal
 P={"models":{"gemini-3.1-flash-lite":{"input_price_per_million":".25","output_price_per_million":"1.50"}}}
 def obs(p):
@@ -51,6 +53,28 @@ class TestLearning(unittest.TestCase):
         self.assertIn("Ospreay won",find_source_excerpt(o,t))
         t["source_url"]="https://example.test/b"
         self.assertIsNone(find_source_excerpt(o,t))
+    def test_lifecycle_proposed_only_and_resume(self):
+        from modules.editorial_knowledge_store import Store
+        from modules.editorial_knowledge_ingest import ingest
+        import json
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);source=root/"source";source.mkdir()
+            (source/"1.audit.json").write_text(json.dumps({"post_id":1,"verified":True,
+                "corrections":[{"before":"segment","after":"segmento","field":"content"}]}))
+            ingest(source,root/"store")
+            with Store(root/"store").locked() as store:
+                oid=next(iter(store.state["observations"]))
+                state={"attempts":{"a":{"candidate_id":"EKBR-test","status":"completed","evidence_ids":[oid],
+                    "proposal":{"status":"proposed","principle":"Translate segment as segmento in narrative",
+                    "scope":"wrestling report narration","exception":"official show name","counterexample":"Segment Live"}}}}
+                self.assertEqual(materialize_proposals(store,state,lambda *_:None),1)
+                self.assertEqual(len(store.state["proposals"]),1)
+                pid=state["attempts"]["a"]["ekb_proposal_id"]
+                self.assertEqual(store.state["proposals"][pid]["status"],"proposed")
+                self.assertFalse(store.state["releases"])
+                del state["attempts"]["a"]["ekb_proposal_id"]
+                self.assertEqual(materialize_proposals(store,state,lambda *_:None),1)
+                self.assertEqual(len(store.state["proposals"]),1)
     def test_parse_reject(self):
         with self.assertRaises(ValueError):parse('{"status":"active"}')
     def test_reserve_positive(self):
