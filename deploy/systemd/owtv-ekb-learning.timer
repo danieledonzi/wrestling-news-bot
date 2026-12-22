@@ -1,0 +1,8 @@
+[Unit]
+Description=Schedule OWTV EKB advisory learning
+[Timer]
+OnCalendar=*-*-* 02,08,14,20:15:00 UTC
+Persistent=true
+RandomizedDelaySec=120
+[Install]
+WantedBy=timers.target
