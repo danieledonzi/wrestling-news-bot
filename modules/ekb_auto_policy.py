@@ -49,6 +49,11 @@ def discover(projection):
 
 def resolve_rule(rid,assessment):
     if rid in RULES:return RULES[rid]
+    if rid.startswith("EKB-F-"):
+        from modules.ekb_fidelity_policy import RULES as fidelity_rules
+        rule=fidelity_rules.get(rid)
+        if rule is None:raise ValueError("fidelity_rule_invalid")
+        return rule
     pair=assessment.get("terms",{})
     rule=dynamic_rule(pair.get("bad"),pair.get("good"))
     if not rule or rule_id(rule["bad"],rule["good"])!=rid:raise ValueError("dynamic_rule_invalid")
@@ -229,24 +234,25 @@ def apply_semantic_verification(assessment,groups,state):
             assessment[rid]["status"]="semantic_check_not_confirmed"
     return assessment
 
-def publish(root,assessment,authority,previous=None,now=None):
+def publish(root,assessment,authority,previous=None,now=None,fidelity_authority=None):
     """Publish a bounded receipt; counterexample suspension is sticky until
     an explicit policy revision. No free text in the manifest."""
     now=now or datetime.datetime.now(datetime.timezone.utc)
     suspended=set((previous or {}).get("suspended",[]))
-    suspended.update(k for k,v in assessment.items() if v["status"]=="contradicted")
-    active=sorted(k for k,v in assessment.items() if v["status"]=="validated" and k not in suspended)[:16]
+    suspended.update(k for k,v in assessment.items() if v["status"] in {"contradicted","counterexample_requires_review"})
+    active=sorted(k for k,v in assessment.items() if v["status"]=="validated" and k not in suspended and (not k.startswith("EKB-F-") or fidelity_authority))[:16]
     compact={}
     for rid in active:
         a=assessment[rid]
         compact[rid]={**a,"holdout":a["holdout"][:1]}
     body={"version":VERSION,"authority":authority,"generated_at":now.isoformat(),
           "active":active,"suspended":sorted(suspended),"assessment":compact}
+    if fidelity_authority:body["fidelity_authority"]=fidelity_authority
     value={"body":body,"sha256":digest(body)}
     atomic_json(root/"safe_lessons.json",value)
     return value
 
-def read_manifest(path,authority,now=None,allow_expired=False):
+def read_manifest(path,authority,now=None,allow_expired=False,fidelity_authority=None):
     if path.is_symlink() or path.parent.is_symlink():raise ValueError("manifest_symlink")
     with path.open("rb") as f:raw=f.read(131073)
     if len(raw)>131072:raise ValueError("manifest_size")
@@ -259,9 +265,11 @@ def read_manifest(path,authority,now=None,allow_expired=False):
     for rid in body["active"]:
         a=body["assessment"][rid]
         rule=resolve_rule(rid,a)
-        if rule.get("dynamic"):
+        if rid.startswith("EKB-F-") or rule.get("dynamic"):
+            if rid.startswith("EKB-F-") and (not fidelity_authority or body.get("fidelity_authority")!=fidelity_authority):
+                raise ValueError("fidelity_authority_required")
             receipt=a.get("semantic_verification",{})
-            if not re.fullmatch(r"[0-9a-f]{64}",receipt.get("prompt_sha256","")) or receipt.get("decision")!="safe_lexical":
+            if not re.fullmatch(r"[0-9a-f]{64}",receipt.get("prompt_sha256","")) or receipt.get("decision")!=("safe_fidelity" if rid.startswith("EKB-F-") else "safe_lexical"):
                 raise ValueError("manifest_semantic_verification")
         rows=a["derivation"]+a["holdout"]
         if a["status"]!="validated" or len(a["derivation"])!=2 or len(a["holdout"])<1 or a["counterexamples"] or len({r["post_id"] for r in rows})<3 or len({r["source_url_sha256"] for r in rows})<3 or len({r["source_sha256"] for r in rows})<3:raise ValueError("manifest_proof")
