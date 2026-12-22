@@ -125,7 +125,7 @@ def select_context(consumer: str, blocks: list[dict[str, Any]]) -> Context:
             try:
                 from modules.ekb_auto_policy import resolve_rule,matches,read_manifest
                 from modules.editorial_knowledge_store import store_path
-                manifest,auto_hash=read_manifest(store_path()/'safe_lessons.json',authority)
+                manifest,auto_hash=read_manifest(store_path()/'safe_lessons.json',authority,fidelity_authority=os.getenv('OWTV_EKB_FIDELITY_AUTHORITY_REF','').strip())
                 auto_lines=list(lines); auto_skipped=[]
                 for ident in manifest['active']:
                     rule=resolve_rule(ident,manifest['assessment'][ident])
