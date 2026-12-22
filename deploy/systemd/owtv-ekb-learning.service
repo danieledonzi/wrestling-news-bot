@@ -1,0 +1,13 @@
+[Unit]
+Description=OWTV EKB bounded advisory learning
+After=network-online.target
+[Service]
+Type=oneshot
+User=opc
+WorkingDirectory=/opt/owtv/wrestling-news-bot
+EnvironmentFile=/opt/owtv/wrestling-news-bot/.env
+Environment=OWTV_EKB_LEARNING_API_ENABLED=true
+UMask=0077
+Nice=10
+TimeoutStartSec=900
+ExecStart=/opt/owtv/wrestling-news-bot/.venv/bin/python -m scripts.ekb_learning --store /home/opc/owtv-editorial-knowledge --historical-ledger /home/opc/owtv-ekb7r-validation/review_decision_ledger.json --learning-root /home/opc/owtv-ekb7r-learning/worker --paid
