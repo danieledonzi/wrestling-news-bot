@@ -222,7 +222,7 @@ def run(projection,ledger,state,prices,save,*,paid=False,provider=call_gemini,no
             attempt["prompt_identity_reconstructed"]=True
             changed=True
     if changed:save(state)
-    seen={(a.get("candidate_id"),a.get("prompt_sha256")) for a in attempts.values()}
+    seen={(a.get("candidate_id"),a.get("prompt_sha256"),a.get("validation_evidence_sha256")) for a in attempts.values()}
     n=0;blocked_prompt=0
     advisory={x["id"]:x for x in ledger}
     recurring={x["id"] for g in inventory["candidates"] for x in g["evidence"]}
@@ -281,11 +281,12 @@ def run(projection,ledger,state,prices,save,*,paid=False,provider=call_gemini,no
         if not prompt or len(prompt.encode())>MAX_INPUT_BYTES:
             blocked_prompt+=1;continue
         revision=hashlib.sha256(prompt.encode()).hexdigest()
-        key=ident+":"+revision
+        proof=g.get("validation_evidence_sha256")
+        key=ident+":"+revision+(":"+proof if proof else "")
         if not g.get("validation_prompt") and any(a.get("candidate_id")==ident and a.get("proposal",{}).get("status")=="proposed"
                and set(a.get("group_evidence_ids",a.get("evidence_ids",[])))=={x["id"] for x in g["evidence"]}
                for a in attempts.values()):continue
-        if key in attempts or (ident,revision) in seen:continue
+        if key in attempts or (ident,revision,proof) in seen:continue
         if not paid:continue
         if n>=MAX_CALLS:break
         amount=reserve(prompt,prices)
@@ -296,9 +297,9 @@ def run(projection,ledger,state,prices,save,*,paid=False,provider=call_gemini,no
                        "prompt_sha256":revision,
                        "runtime_authority":False,"agent":"Menzo" if g.get("pair_source_review") else "Bob",
                        "purpose":g.get("validation_purpose","safe_lexical_validation") if g.get("validation_prompt") else "lesson_synthesis",
-                       "evidence_tier":g.get("recovery_tier","canonical_or_direct")}
+                       "evidence_tier":g.get("recovery_tier","canonical_or_direct"),"validation_evidence_sha256":proof}
         save(state)  # reservation durable before dispatch; no retry on ambiguity
-        cost+=amount;n+=1;seen.add((ident,revision))
+        cost+=amount;n+=1;seen.add((ident,revision,proof))
         try:
             result=provider(prompt,key)
             attempts[key].update(status="completed",proposal=result)

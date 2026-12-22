@@ -266,11 +266,16 @@ def read_manifest(path,authority,now=None,allow_expired=False,fidelity_authority
         a=body["assessment"][rid]
         rule=resolve_rule(rid,a)
         if rid.startswith("EKB-F-") or rule.get("dynamic"):
-            if rid.startswith("EKB-F-") and (not fidelity_authority or body.get("fidelity_authority")!=fidelity_authority):
-                raise ValueError("fidelity_authority_required")
             receipt=a.get("semantic_verification",{})
             if not re.fullmatch(r"[0-9a-f]{64}",receipt.get("prompt_sha256","")) or receipt.get("decision")!=("safe_fidelity" if rid.startswith("EKB-F-") else "safe_lexical"):
                 raise ValueError("manifest_semantic_verification")
         rows=a["derivation"]+a["holdout"]
+        if rid.startswith("EKB-F-") and (not body.get("fidelity_authority") or a.get("semantic_verification",{}).get("evidence_sha256")!=digest(rows)):
+            raise ValueError("manifest_fidelity_proof_digest")
         if a["status"]!="validated" or len(a["derivation"])!=2 or len(a["holdout"])<1 or a["counterexamples"] or len({r["post_id"] for r in rows})<3 or len({r["source_url_sha256"] for r in rows})<3 or len({r["source_sha256"] for r in rows})<3:raise ValueError("manifest_proof")
+    # Historical integrity is independent of current authorization. Runtime
+    # filters only fidelity entries on revocation/rotation, preserving lexical.
+    # Writer reads the original body to retain existing sticky suspensions.
+    if not allow_expired and (not fidelity_authority or body.get("fidelity_authority")!=fidelity_authority):
+        body={**body,"active":[rid for rid in body["active"] if not rid.startswith("EKB-F-")]}
     return body,data["sha256"]
