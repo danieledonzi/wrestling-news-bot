@@ -121,3 +121,18 @@ def test_event_index_retains_history_across_rotation(tmp_path):
     p.rename(tmp_path/"events.old");p.write_text(row("b"))
     i=m.index_events(p,i,now)
     assert i["coverage_gap"] and {r["aid"] for r in i["rows"]}=={"a","b"}
+
+def test_timestamp_after_scan_start_is_preserved(tmp_path):
+    now=dt.datetime(2026,12,23,tzinfo=dt.timezone.utc)
+    p=tmp_path/"events.jsonl"
+    p.write_text(json.dumps({"event_type":"model_attempt_completed","run_id":"run","attempt_id":"a","timestamp_utc":(now+dt.timedelta(microseconds=1)).isoformat(),"status":"success"})+"\n")
+    idx=m.index_events(p,{},now)
+    assert len(idx["rows"])==1
+    assert len(m.index_events(p,idx,now+dt.timedelta(seconds=1))["rows"])==1
+
+def test_measure_skips_trace_scan_when_no_rules(tmp_path):
+    now=dt.datetime(2026,12,23,tzinfo=dt.timezone.utc)
+    (tmp_path/"article.published_trace.json").write_text("{}")
+    with patch.object(m,"read",side_effect=AssertionError("unexpected body read")):
+        result=m.measure({},tmp_path,tmp_path,{"rows":[],"coverage_gap":False,"malformed_lines":0},now)
+    assert result["trace_candidates"]==0

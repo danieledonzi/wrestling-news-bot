@@ -193,17 +193,22 @@ def measure(assessment,trace_root,audit_root,event_index,now):
     paths=collections.defaultdict(list)
     for f in audit_root.glob("run-*/*.audit.json"):
         if re.fullmatch(r"\d+\.audit\.json",f.name):paths[int(f.name.split(".")[0])].append(f)
-    seen={};ambiguous=set()
+    seen={};ambiguous=set();changed=0
     cutoff=now-dt.timedelta(days=WINDOW)
-    for f in trace_root.glob("*.published_trace.json"):
-        t,_=read(f,trace_root)
+    # First pass keeps only compact paths and artifact hashes; no full corpus
+    # bodies in RAM. Second pass rechecks the exact same version before use.
+    for f in trace_root.glob("*.published_trace.json") if rules else ():
+        t,h=read(f,trace_root)
         if not isinstance(t,dict):continue
         post=t.get("wp_post_id");time=stamp(t.get("published_at"))
-        if type(post) is not int or not time or not cutoff<=time<=now or not valid_trace(t,post):continue
+        if type(post) is not int or not time or not cutoff<=time<=now:continue
         if post in seen:ambiguous.add(post)
-        seen[post]=t
-    for post,t in seen.items():
-        if post in ambiguous:continue
+        seen[post]=(f,h,valid_trace(t,post))
+    for post,(f,h,eligible) in seen.items():
+        if post in ambiguous or not eligible:continue
+        t,current=read(f,trace_root)
+        if h!=current or not isinstance(t,dict) or not valid_trace(t,post):
+            changed+=1;continue
         matching=[rid for rid,r in rules.items() if matches(r,t["source_cleaned_full_text"])]
         if not matching:continue
         ids=match_publication(t,dispatch,published)
@@ -228,7 +233,7 @@ def measure(assessment,trace_root,audit_root,event_index,now):
         c["review_priority"]="repeated_observed_error" if b["matching_correction"]>=3 else "collect_evidence"
     return {"version":"ekb7t-observational-v1","window_days":WINDOW,"generated_at":now.isoformat(),
        "coverage_gap":event_index["coverage_gap"],"malformed_lines":event_index["malformed_lines"],
-       "trace_candidates":len(seen),"ambiguous_traces":len(ambiguous),"lessons":counts,"pinned_lesson_successful_attempts":pinned,
+       "trace_candidates":len(seen),"ambiguous_traces":len(ambiguous),"changed_traces":changed,"lessons":counts,"pinned_lesson_successful_attempts":pinned,
        "limitations":["successful provider attempt is not causal exposure proof","reviewed_no_change is not independently proven absence of error","reports and pinned non-automatic lessons: attempts only, no version-matched outcome join","before is relative to first observed dispatch in retained index","matching correction signature is conservative observational proxy, not a causal effect"]}
 
 def update(root,assessment,trace_root,audit_root,event_path,now=None):
