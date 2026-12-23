@@ -49,6 +49,12 @@ def discover(projection):
 
 def resolve_rule(rid,assessment):
     if rid in RULES:return RULES[rid]
+    if rid.startswith("EKB-F-D"):
+        from modules.ekb_discovery import rule,rule_id as discovered_id
+        spec=assessment.get("spec")
+        resolved=rule(spec)
+        if resolved is None or discovered_id(spec)!=rid:raise ValueError("discovered_rule_invalid")
+        return resolved
     if rid.startswith("EKB-F-"):
         from modules.ekb_fidelity_policy import RULES as fidelity_rules
         rule=fidelity_rules.get(rid)
@@ -234,13 +240,13 @@ def apply_semantic_verification(assessment,groups,state):
             assessment[rid]["status"]="semantic_check_not_confirmed"
     return assessment
 
-def publish(root,assessment,authority,previous=None,now=None,fidelity_authority=None):
+def publish(root,assessment,authority,previous=None,now=None,fidelity_authority=None,discovery_authority=None):
     """Publish a bounded receipt; counterexample suspension is sticky until
     an explicit policy revision. No free text in the manifest."""
     now=now or datetime.datetime.now(datetime.timezone.utc)
     suspended=set((previous or {}).get("suspended",[]))
     suspended.update(k for k,v in assessment.items() if v["status"] in {"contradicted","counterexample_requires_review"})
-    active=sorted(k for k,v in assessment.items() if v["status"]=="validated" and k not in suspended and (not k.startswith("EKB-F-") or fidelity_authority))[:16]
+    active=sorted(k for k,v in assessment.items() if v["status"]=="validated" and k not in suspended and (not k.startswith("EKB-F-") or fidelity_authority) and (not k.startswith("EKB-F-D") or discovery_authority))[:16]
     compact={}
     for rid in active:
         a=assessment[rid]
@@ -248,11 +254,12 @@ def publish(root,assessment,authority,previous=None,now=None,fidelity_authority=
     body={"version":VERSION,"authority":authority,"generated_at":now.isoformat(),
           "active":active,"suspended":sorted(suspended),"assessment":compact}
     if fidelity_authority:body["fidelity_authority"]=fidelity_authority
+    if discovery_authority:body["discovery_authority"]=discovery_authority
     value={"body":body,"sha256":digest(body)}
     atomic_json(root/"safe_lessons.json",value)
     return value
 
-def read_manifest(path,authority,now=None,allow_expired=False,fidelity_authority=None):
+def read_manifest(path,authority,now=None,allow_expired=False,fidelity_authority=None,discovery_authority=None):
     if path.is_symlink() or path.parent.is_symlink():raise ValueError("manifest_symlink")
     with path.open("rb") as f:raw=f.read(131073)
     if len(raw)>131072:raise ValueError("manifest_size")
@@ -265,6 +272,7 @@ def read_manifest(path,authority,now=None,allow_expired=False,fidelity_authority
     for rid in body["active"]:
         a=body["assessment"][rid]
         rule=resolve_rule(rid,a)
+        if rid.startswith("EKB-F-D") and not body.get("discovery_authority"):raise ValueError("manifest_discovery_authority")
         if rid.startswith("EKB-F-") or rule.get("dynamic"):
             receipt=a.get("semantic_verification",{})
             if not re.fullmatch(r"[0-9a-f]{64}",receipt.get("prompt_sha256","")) or receipt.get("decision")!=("safe_fidelity" if rid.startswith("EKB-F-") else "safe_lexical"):
@@ -278,4 +286,6 @@ def read_manifest(path,authority,now=None,allow_expired=False,fidelity_authority
     # Writer reads the original body to retain existing sticky suspensions.
     if not allow_expired and (not fidelity_authority or body.get("fidelity_authority")!=fidelity_authority):
         body={**body,"active":[rid for rid in body["active"] if not rid.startswith("EKB-F-")]}
+    if not allow_expired and (not discovery_authority or body.get("discovery_authority")!=discovery_authority):
+        body={**body,"active":[rid for rid in body["active"] if not rid.startswith("EKB-F-D")]}
     return body,data["sha256"]

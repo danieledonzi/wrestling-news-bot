@@ -416,6 +416,24 @@ def main(argv=None):
         fidelity_assessment=fidelity.assess(projection,ledger,traces,reports,audit_root)
         fidelity_groups=fidelity.groups(fidelity_assessment,projection,ledger,traces,reports,audit_root) if fidelity_authority else []
         validation_groups+=fidelity_groups
+        from modules import ekb_discovery as discovery
+        discovery_authority=os.getenv("OWTV_EKB_DISCOVERY_AUTHORITY_REF","").strip()
+        discovered,discovery_samples=discovery.assess(projection,ledger,traces,reports,audit_root)
+        discovery_groups=discovery.groups(discovered,discovery_samples) if fidelity_authority and discovery_authority else []
+        fidelity_assessment.update(discovered)
+        fidelity_groups+=discovery_groups
+        validation_groups+=discovery_groups
+        # Observational recurrence prioritizes fresh evidence checks; never
+        # bypass evidence identity, approval or budget, nor retry a cached call.
+        try:
+            from modules.ekb_effectiveness import update
+            effectiveness=update(root,{**assessment,**fidelity_assessment},a.trace_root,audit_root,
+                                 ROOT/"state/newsroom/canonical_event_ledger.jsonl")
+            priority={k for k,v in effectiveness["lessons"].items() if v["review_priority"]=="repeated_observed_error"}
+            validation_groups.sort(key=lambda g:g["candidate_id"] not in priority)
+            effectiveness_status="updated"
+        except Exception as exc:
+            effectiveness_status="unavailable:"+type(exc).__name__
         result=run(projection,ledger,state,load(ROOT/"config/gemini_pricing.json"),
             lambda s:atomic_json(state_path,s),paid=a.paid,
             traces=traces,validation_groups=validation_groups,recovered=recovered)
@@ -426,14 +444,17 @@ def main(argv=None):
         # Verify separate semantic decision; generated prose is never emitted.
         assessment=apply_semantic_verification(assessment,[g for g in validation_groups if not g.get("validation_purpose")],state)
         assessment.update(fidelity.apply(fidelity_assessment,fidelity_groups,state))
+        result["learning_summary"]["discovered_semantic_candidates"]=len(discovered)
+        result["learning_summary"]["discovered_semantic_validation_groups"]=len(discovery_groups)
+        result["learning_summary"]["effectiveness_status"]=effectiveness_status
         atomic_json(root/"safe_assessment.json",assessment)
         authority=os.getenv("OWTV_EKB_AUTOMATIC_AUTHORITY_REF","").strip()
         if authority:
             with Store(a.store).locked() as store:
                 # Read sticky suspensions even when a previous result expired.
                 path=store.root/"safe_lessons.json"
-                prior=read_manifest(path,authority,allow_expired=True,fidelity_authority=fidelity_authority)[0] if path.exists() else None
-                value=publish(store.root,assessment,authority,prior,fidelity_authority=fidelity_authority)
+                prior=read_manifest(path,authority,allow_expired=True,fidelity_authority=fidelity_authority,discovery_authority=discovery_authority)[0] if path.exists() else None
+                value=publish(store.root,assessment,authority,prior,fidelity_authority=fidelity_authority,discovery_authority=discovery_authority)
             result["learning_summary"]["automatic_lexical_active"]=[x for x in value["body"]["active"] if not x.startswith("EKB-F-")]
             result["learning_summary"]["automatic_fidelity_active"]=[x for x in value["body"]["active"] if x.startswith("EKB-F-")]
         result["learning_summary"]["automatic_lexical_validation"]={k:v["status"] for k,v in assessment.items()}
