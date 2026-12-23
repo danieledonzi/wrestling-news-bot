@@ -29,12 +29,11 @@ def index_events(path,previous,now):
         st=os.fstat(f.fileno()); identity=[st.st_dev,st.st_ino]
         same=previous.get("identity")==identity and 0<=previous.get("offset",-1)<=st.st_size
         start=previous["offset"] if same else max(0,st.st_size-SCAN)
-        gap=not same and start>0 or same and st.st_size-start>SCAN
+        gap=(not same and (start>0 or bool(previous))) or (same and st.st_size-start>SCAN)
         if gap:start=max(0,st.st_size-SCAN)
-        if same:
-            for x in previous.get("rows",[]):
-                t=stamp(x.get("t"))
-                if t and t>=cutoff:out[tuple(x["key"])]=x
+        for x in previous.get("rows",[]):
+            t=stamp(x.get("t"))
+            if t and t>=cutoff:out[tuple(x["key"])]=x
         f.seek(start)
         if gap and start:f.readline()
         malformed=0
@@ -44,7 +43,7 @@ def index_events(path,previous,now):
             try:d=json.loads(line)
             except (ValueError, UnicodeError):malformed+=1;continue
             k=d.get("event_type");t=stamp(d.get("timestamp_utc"))
-            if not t or t<cutoff or t>now:continue
+            if not t or t<cutoff:continue
             if k not in {"knowledge_prompt_dispatch","model_attempt_completed","publication_completed","report_published"}:continue
             run=d.get("run_id");cid=d.get("content_id");aid=d.get("attempt_id")
             if not isinstance(run,str):continue
@@ -169,7 +168,8 @@ def signature(rid,rule,b,a):
 
 def measure(assessment,trace_root,audit_root,event_index,now):
     from modules.ekb_auto_policy import valid_trace
-    dispatch,published,exposure,report=cohorts(event_index["rows"])
+    events=[r for r in event_index["rows"] if stamp(r.get("t")) and stamp(r["t"])<=now]
+    dispatch,published,exposure,report=cohorts(events)
     rules={}
     for rid,a in sorted(assessment.items()):
         try:r=dict(resolve_rule(rid,a))
@@ -178,8 +178,8 @@ def measure(assessment,trace_root,audit_root,event_index,now):
         rules[rid]=r
     first={}
     pinned=collections.defaultdict(collections.Counter);pinned_seen=set()
-    successful={(r["run"],r["aid"]) for r in event_index["rows"] if r["kind"]=="model_attempt_completed" and r["status"]=="success"}
-    for row in event_index["rows"]:
+    successful={(r["run"],r["aid"]) for r in events if r["kind"]=="model_attempt_completed" and r["status"]=="success"}
+    for row in events:
         key=(row["run"],row["aid"])
         if row["kind"]=="knowledge_prompt_dispatch" and key in successful and key not in pinned_seen:
             pinned_seen.add(key)

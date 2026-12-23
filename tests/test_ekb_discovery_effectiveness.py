@@ -112,3 +112,12 @@ def test_wordpress_reordered_footer_attributes():
     trace={"source_url":"https://example.test/a","published_cleaned_full_text":"Testo."}
     raw='<p>Testo.</p>\n<p class="owtv-source-attribution"><em>Fonte: <a href="https://example.test/a" rel="nofollow noopener" target="_blank">Fonte</a>.</em></p>'
     assert m.body_matches(raw,trace)
+
+def test_event_index_retains_history_across_rotation(tmp_path):
+    now=dt.datetime(2026,12,23,tzinfo=dt.timezone.utc)
+    def row(a):return json.dumps({"event_type":"model_attempt_completed","run_id":"run","attempt_id":a,"timestamp_utc":now.isoformat(),"status":"success"})+"\n"
+    p=tmp_path/"events.jsonl";p.write_text(row("a"))
+    i=m.index_events(p,{},now)
+    p.rename(tmp_path/"events.old");p.write_text(row("b"))
+    i=m.index_events(p,i,now)
+    assert i["coverage_gap"] and {r["aid"] for r in i["rows"]}=={"a","b"}
