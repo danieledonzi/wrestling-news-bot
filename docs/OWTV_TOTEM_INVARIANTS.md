@@ -302,7 +302,7 @@ eviction never undo C01/S01. Diagnostic replays never apply their alternative de
 
 ## TOTEM-P01 — Quality floor, frozen priority and rolling publication pressure
 
-**Owner approved: 2026-10-24.** Explicitly supersedes earlier unconditional SHOULD publication/live exceptions and
+**Owner approved: 2026-10-24; narrow ordinary-SHOULD amendment approved 2026-12-27.** Explicitly supersedes earlier unconditional SHOULD publication/live exceptions and
 calendar-day-only pacing where they conflict. Source/report independence, full-body input, immutable classes,
 terminal skips, pair admission and duplicate authority remain in force.
 
@@ -314,8 +314,11 @@ terminal skips, pair admission and duplicate authority remain in force.
 - Count successful news in the preceding rolling 24 hours, excluding reports, dry runs and failed publications.
   The interval is (now minus 24 hours, now]. Midnight never resets pressure. Current-day reporting and the soft
   midnight lifecycle remain separate concepts.
-- With fewer than 25 news already published/reserved, use strict ordinary selection. At 25–29, admit only MUST
+- With fewer than 25 news already published/reserved, use strict ordinary selection. At 25–27 admit MUST
+  and both ordinary and priority SHOULD, never SOFT or unclassified rows. At 28–29 admit only MUST
   and priority SHOULD. At 30 or more, admit only MUST. All thresholds describe the count BEFORE the next item.
+  The 2026-12-27 amendment changes only the ordinary SHOULD stop from 25 to 28 (pressure policy v2);
+  it does not reopen v1 terminal decisions, alter classes/priority, or create a buffer or additional AI calls.
   Reserve headroom within each run so a batch cannot bypass a boundary. MUST is always exempt after duplicate
   clearance and technical safeguards; 30 remains a reference rather than an absolute mandatory-news ceiling.
 - Apply the gate before translation and at Publisher, including retries. SHOULD rejected for pressure is terminal

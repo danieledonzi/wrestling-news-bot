@@ -23,8 +23,9 @@ Full soft input remains optional competition under this contract, with no change
 
 TOTEM-P01/D03/T01 in `docs/OWTV_TOTEM_INVARIANTS.md` explicitly supersede unconditional SHOULD publication,
 its blanket live exception and calendar-day-only pressure below. These older sections describe the pre-amendment
-contract where inconsistent: the current gate is rolling 24h, ordinary selection below 25, MUST/priority SHOULD at
-25–29, and MUST only from 30. First class and coverage_priority remain immutable; pressure exclusions are terminal
+contract where inconsistent. As amended by the owner on 2026-12-27, the gate is rolling 24h:
+strict ordinary selection below 25, MUST and all SHOULD at 25–27, MUST/priority SHOULD at 28–29,
+and MUST only from 30 (pressure policy v2). SOFT still stops at 25. First class and coverage_priority remain immutable; pressure exclusions are terminal
 without class rewriting. MUST, report autonomy, soft midnight expiry and duplicate safeguards remain in force.
 Primary V10 and duplicate V5 are current; old primary rows are reused without migration calls.
 

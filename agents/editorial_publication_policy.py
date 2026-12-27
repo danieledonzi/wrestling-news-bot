@@ -8,9 +8,9 @@ from typing import Any, Mapping
 
 from agents.news_scheduling import is_successful_news_publication, publication_timestamp
 
-POLICY_VERSION = 'owtv_publication_pressure_v1'
+POLICY_VERSION = 'owtv_publication_pressure_v2'
 SOFT_STOP = 25
-ORDINARY_SHOULD_STOP = 25
+ORDINARY_SHOULD_STOP = 28
 PRIORITY_SHOULD_STOP = 30
 
 
@@ -70,8 +70,11 @@ def rejection_reason(row, count):
         return None
     if count >= PRIORITY_SHOULD_STOP:
         return 'publication_pressure:30_must_only'
-    if count >= ORDINARY_SHOULD_STOP and not (cls == 'SHOULD_PUBLISH' and coverage_priority(row)):
-        return 'publication_pressure:25_priority_should_only'
+    # Keep SOFT and legacy/unclassified non-MUST rows at the original 25 stop.
+    if cls != 'SHOULD_PUBLISH' and count >= SOFT_STOP:
+        return 'publication_pressure:25_non_should_stop'
+    if cls == 'SHOULD_PUBLISH' and count >= ORDINARY_SHOULD_STOP and not coverage_priority(row):
+        return 'publication_pressure:28_priority_should_only'
     return None
 
 

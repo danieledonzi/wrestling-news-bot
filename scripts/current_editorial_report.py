@@ -368,8 +368,20 @@ def publication_pressure_observation(runs, since, until):
             for row in (run.get('publisher') or {}).get(section, []):
                 if isinstance(row, dict) and str(row.get('reason') or '').startswith('publication_pressure:') and url_key(row):
                     publisher_rejected[url_key(row)] = compact(row)
+    # Report the policy actually recorded in each run, not today's policy retroactively.
+    policy_counts = {}
+    for observation in observations:
+        version = observation.get('policy_version')
+        ordinary_stop = observation.get('ordinary_should_stop')
+        if version == 'owtv_publication_pressure_v1' and ordinary_stop is None:
+            ordinary_stop = 25  # The explicitly versioned v1 contract.
+        key = (version, observation.get('soft_stop'), ordinary_stop, observation.get('priority_should_stop'))
+        policy_counts[key] = policy_counts.get(key, 0) + 1
+    observed_policies = [dict(policy_version=version, soft_stop=soft, ordinary_should_stop=ordinary,
+                              priority_should_stop=priority, runs_observed=count)
+                         for (version, soft, ordinary, priority), count in policy_counts.items()]
     return {'available': bool(observations), 'runs_observed': len(observations),
-        'observations': observations, 'terminal_skipped_unique_observed': len(set(rejected) | set(publisher_rejected)),
+        'observations': observations, 'observed_policies': observed_policies, 'terminal_skipped_unique_observed': len(set(rejected) | set(publisher_rejected)),
         'terminal_skipped': list(rejected.values()), 'publisher_guard_skipped': list(publisher_rejected.values()),
         'maximum_published_news_24h_at_decision': max((r['published_news_24h'] for r in observations), default=None),
         'meaning': 'Contatori mobili al momento della selezione, non sommabili e non massimo continuo delle pubblicazioni. Esclusioni terminali per pressione, non duplicate, riclassificazioni o blocchi tecnici. Il campione pre-riforma non certifica assenza di scarti.',
@@ -546,7 +558,7 @@ def render_summary(r: dict) -> str:
         f"Duplicate nel percorso primario: coppie ammesse uniche osservate {life['duplicates']['unique_admitted_pairs_observed']}; URL chiusi per duplicate {len(life['duplicates']['terminal_duplicate_urls'])}",
         f"Controlli di traduzione: {r['translation_signals']['status_counts'] if r['translation_signals']['available'] else 'n.d.'}; riprodotto non significa errore semantico."]
     pressure = r.get('publication_pressure') or {}
-    lines.append(f"Progressività 24h mobili: run osservate {pressure.get('runs_observed', 0)}; scarti terminali unici osservati {pressure.get('terminal_skipped_unique_observed', 0) if pressure.get('available') else 'n.d.'}; massimo contatore osservato alla selezione {num(pressure.get('maximum_published_news_24h_at_decision'))}. Report esclusi; sotto 25 selezione ordinaria rigorosa, 25–29 MUST/SHOULD prioritari, da 30 MUST. Il contatore non si azzera a mezzanotte.")
+    lines.append(f"Progressività 24h mobili: run osservate {pressure.get('runs_observed', 0)}; scarti terminali unici osservati {pressure.get('terminal_skipped_unique_observed', 0) if pressure.get('available') else 'n.d.'}; massimo contatore osservato alla selezione {num(pressure.get('maximum_published_news_24h_at_decision'))}. Report esclusi; il contatore non si azzera a mezzanotte. Soglie osservate per versione (SOFT / SHOULD ordinarie / SHOULD prioritarie): {pressure.get('observed_policies') or 'n.d.'}. MUST esenti.")
     lines.append("Qualità della riforma: verificare su fonti complete il valore autonomo degli SHOULD, la priorità congelata, i follow-up con almeno metà informazione nuova e la naturalezza/fedeltà delle traduzioni. Le metriche automatiche non certificano questi giudizi semantici.")
     overall = r["economics"]["overall"]
     lines.append(f"Costo Gemini calcolato a listino: {num(overall.get('complete_window_computed_list_price_cost'))} {overall.get('currency') or 'n.d.'}; copertura {overall['coverage']}")
