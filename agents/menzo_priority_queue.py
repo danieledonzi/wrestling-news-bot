@@ -177,7 +177,8 @@ def schedule(projected: dict[str, Any], snapshot: Mapping[str, Any]) -> None:
     projected.setdefault('postprocess', {})['publication_pressure'] = {
         'policy_version': pressure.POLICY_VERSION, 'window_hours': 24,
         'published_news_24h': count, 'reserved_after_strong': reserved,
-        'soft_stop': pressure.SOFT_STOP, 'priority_should_stop': pressure.PRIORITY_SHOULD_STOP,
+        'soft_stop': pressure.SOFT_STOP, 'ordinary_should_stop': pressure.ORDINARY_SHOULD_STOP,
+        'priority_should_stop': pressure.PRIORITY_SHOULD_STOP,
         'should_priority_selected': sum(pressure.coverage_priority(row) for row in kept),
         'terminal_skipped': [{'url': row.get('url') or row.get('source_url'),
             'editorial_class': pressure.primary_class(row), 'reason': row['reason'],

@@ -37,9 +37,14 @@ def isolate(monkeypatch, tmp_path, n):
 
 @pytest.mark.parametrize('count,cls,priority,allowed', [
     (0, 'SHOULD_PUBLISH', False, True), (24, 'SHOULD_PUBLISH', False, True),
-    (25, 'SHOULD_PUBLISH', False, False), (25, 'SHOULD_PUBLISH', True, True),
+    (25, 'SHOULD_PUBLISH', False, True), (27, 'SHOULD_PUBLISH', False, True),
+    (28, 'SHOULD_PUBLISH', False, False), (29, 'SHOULD_PUBLISH', False, False),
+    (25, 'SHOULD_PUBLISH', True, True), (28, 'SHOULD_PUBLISH', True, True),
     (29, 'SHOULD_PUBLISH', True, True), (30, 'SHOULD_PUBLISH', True, False),
+    (30, 'SHOULD_PUBLISH', False, False),
     (24, 'PUBLISHABLE_SOFT', False, True), (25, 'PUBLISHABLE_SOFT', False, False),
+    (27, 'PUBLISHABLE_SOFT', False, False), (28, 'PUBLISHABLE_SOFT', False, False),
+    (24, '', False, True), (25, '', False, False),
     (43, 'MUST_PUBLISH', False, True)])
 def test_pressure_boundary(count, cls, priority, allowed):
     assert (pressure.rejection_reason(article('a', cls, priority), count) is None) == allowed
@@ -55,8 +60,8 @@ def test_counter_survives_midnight_excludes_reports_failures_and_exact_lower_bou
     assert pressure.published_count(rows, now=NOW) == 25
 
 
-def test_batch_cannot_cross_25_and_rejected_url_never_returns(monkeypatch, tmp_path):
-    isolate(monkeypatch, tmp_path, 24)
+def test_batch_cannot_cross_28_and_rejected_url_never_returns(monkeypatch, tmp_path):
+    isolate(monkeypatch, tmp_path, 27)
     a, b = article('a'), article('b')
     primary.remember([dict(a, candidate_id='a'), dict(b, candidate_id='b')],
         [dict(a['editorial_director'], candidate_id='a'), dict(b['editorial_director'], candidate_id='b')],
@@ -66,6 +71,10 @@ def test_batch_cannot_cross_25_and_rejected_url_never_returns(monkeypatch, tmp_p
     assert [r['url'] for r in projected['selected']] == [a['url']]
     assert projected['skipped'][0]['url'] == b['url']
     assert projected['skipped'][0]['editorial_director']['editorial_class'] == 'SHOULD_PUBLISH'
+    assert projected['skipped'][0]['reason'] == 'publication_pressure:28_priority_should_only'
+    telemetry = projected['postprocess']['publication_pressure']
+    assert (telemetry['policy_version'], telemetry['soft_stop'], telemetry['ordinary_should_stop'],
+            telemetry['priority_should_stop']) == ('owtv_publication_pressure_v2', 25, 28, 30)
     assert menzo.source_key(b['url']) in menzo.terminal_skip_memory()
     assert primary.load()[menzo.source_key(b['url'])]['editorial_class'] == 'SHOULD_PUBLISH'
     assert [r['url'] for r in queue._read()] == [a['url']]
@@ -211,3 +220,76 @@ def test_existing_terminal_provenance_survives_retry(monkeypatch,tmp_path):
     assert result['handoff']['publisher_duplicate_safety_blocks']==0
     assert result['handoff']['publisher_publication_pressure_blocks']==0
     assert result['handoff']['publisher_terminal_skip_blocks']==1
+
+
+def test_report_preserves_v1_v2_thresholds_without_reinterpreting_history():
+    from scripts.current_editorial_report import publication_pressure_observation
+    policies = [
+        {'policy_version': 'owtv_publication_pressure_v1', 'soft_stop': 25,
+         'priority_should_stop': 30, 'published_news_24h': 25,
+         'terminal_skipped': [{'url': 'https://quality.test/old',
+                               'reason': 'publication_pressure:25_priority_should_only'}]},
+        {'policy_version': 'owtv_publication_pressure_v2', 'soft_stop': 25,
+         'ordinary_should_stop': 28, 'priority_should_stop': 30, 'published_news_24h': 28,
+         'terminal_skipped': [{'url': 'https://quality.test/new',
+                               'reason': 'publication_pressure:28_priority_should_only'}]},
+    ]
+    runs = [{'recorded_at': NOW.isoformat(), 'run': {'started_at': NOW.isoformat()},
+             'editorial_pipeline': {'scheduling': {'publication_pressure': policy}}}
+            for policy in policies]
+    result = publication_pressure_observation(runs, NOW - timedelta(hours=1), NOW + timedelta(hours=1))
+    assert [(x['policy_version'], x['ordinary_should_stop'], x['runs_observed'])
+            for x in result['observed_policies']] == [
+        ('owtv_publication_pressure_v1', 25, 1),
+        ('owtv_publication_pressure_v2', 28, 1)]
+    assert {x['reason'] for x in result['terminal_skipped']} == {
+        'publication_pressure:25_priority_should_only', 'publication_pressure:28_priority_should_only'}
+
+
+def test_publisher_ordinary_at_27_and_soft_still_stops_at_25(monkeypatch, tmp_path):
+    from agents import publisher
+    rows = history(27)
+    for row in rows.values():
+        row['published_at'] = datetime.now(timezone.utc).isoformat()
+    path = tmp_path / 'publisher.json'
+    path.write_text(json.dumps(rows))
+    monkeypatch.setattr(publisher, 'PUBLISHER_HISTORY_FILE', path)
+    monkeypatch.setattr(publisher, 'load_json', lambda *_: rows)
+    monkeypatch.setattr(publisher, 'build_trace_metadata_index', lambda *_: {})
+    monkeypatch.setattr(publisher, 'publisher_duplicate_safety_filter', lambda a, h: (a, []))
+    monkeypatch.setattr(publisher, 'wp_ready', lambda: (True, 'fixture'))
+    monkeypatch.setattr(publisher, 'DRY_RUN', True)
+    monkeypatch.setattr(publisher, 'MAX_POSTS_PER_RUN', 10)
+    monkeypatch.setattr(publisher, 'write_json', lambda *_: None)
+    attempted = []
+    def publish(a, *_):
+        attempted.append(a['source_url'])
+        return {'source_url': a['source_url'], 'status': 'dry_run'}
+    monkeypatch.setattr(publisher, 'publish_article', publish)
+    candidates = [article('ordinary-1'), article('ordinary-2'), article('soft', 'PUBLISHABLE_SOFT')]
+    for a in candidates:
+        a.update(source_url=a['url'], from_publish_retry_queue=True)
+    candidates[-1]['soft_board'] = {'disposition': 'SOFT_MUST'}
+    result = publisher.run_publisher({'approved_articles': candidates})
+    assert attempted == [candidates[0]['url']]
+    reasons = {x['source_url']: x['reason'] for x in result['skipped_approved_articles']}
+    assert reasons[candidates[1]['url']] == 'publication_pressure:28_priority_should_only'
+    assert reasons[candidates[2]['url']] == 'publication_pressure:25_non_should_stop'
+    assert result['input']['publication_pressure_policy'] == 'owtv_publication_pressure_v2'
+    assert result['handoff']['publisher_publication_pressure_blocks'] == 2
+
+
+def test_v1_pressure_tombstone_is_not_reopened_in_v2(monkeypatch, tmp_path):
+    isolate(monkeypatch, tmp_path, 25)
+    row = article('old-v1')
+    previous = {**row, 'decision': 'skip', 'decision_authority': 'editorial_pacing',
+                'reason': 'publication_pressure:25_priority_should_only',
+                'publication_pressure': {'policy_version': 'owtv_publication_pressure_v1',
+                                         'projected_news_count': 25, 'window_hours': 24}}
+    menzo.save_hard_skips({'skipped': [previous]})
+    before = copy.deepcopy(menzo.terminal_skip_memory()[menzo.source_key(row['url'])])
+    assert pressure.rejection_reason(row, 25) is None
+    projected = {'selected': [row], 'pending': [], 'skipped': []}
+    queue.schedule(projected, {'observation_timestamp': NOW.isoformat()})
+    assert projected['selected'] == []
+    assert menzo.terminal_skip_memory()[menzo.source_key(row['url'])] == before
