@@ -104,13 +104,18 @@ def send_message(message: EmailMessage, config: dict[str, str]) -> None:
 
 def main(argv: list[str] | None = None, *, root: Path = ROOT, bundle: Callable = diagnostic_bundle) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--preview", action="store_true", help="Generate artifacts and an .eml; do not read SMTP credentials or send.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--preview", action="store_true", help="Generate artifacts and an .eml; do not read SMTP credentials or send.")
+    mode.add_argument("--collect-only", action="store_true", help="Generate the normal diagnostic artifacts only; never read SMTP credentials or construct/send mail.")
     parser.add_argument("--output-dir", type=Path, default=root / "reports")
     parser.add_argument("--env-file", type=Path, default=Path("/opt/owtv/report_email.env"))
     args = parser.parse_args(argv)
     now = datetime.now(timezone.utc)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     body, attachments = bundle(root, args.output_dir, now)
+    if args.collect_only:
+        print(f"Daily observations collected: {len(attachments)} current artifacts; no email sent.")
+        return 0
     config = {} if args.preview else load_config(args.env_file)
     message = build_message(body, attachments, now, config)
     if args.preview:
