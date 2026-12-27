@@ -112,6 +112,25 @@ def save(data):
         os.replace(name,STATE)
     finally:
         if os.path.exists(name):os.unlink(name)
+# Reporting-only severity gate. The underlying detectors and report assurance
+# remain authoritative; all observed conditions are retained for the weekly audit.
+def critical_issues(issues, old, t):
+    immediate={"stale_cycle","timer","wordpress","disk"}
+    pending=old.get("first_seen") or {}
+    seen={}
+    critical={}
+    for key,value in issues.items():
+        first=stamp(pending.get(key))
+        if not first or first>t:
+            first=t
+        seen[key]=first.isoformat()
+        # Existing report-assurance thresholds are already policy decisions:
+        # never delay or suppress their alerts/collision/contract failures.
+        if (key in immediate or key.startswith((PREFIX,"report_contract:","report_identity:"))
+                or t-first>=dt.timedelta(minutes=75)):
+            critical[key]=value
+    return critical,seen
+
 def selftest():
     t=now(); s={"ended_at":t.isoformat(),"massy_handoff":{"to_menzo":5},"editorial_director_active":{"status":"VALIDATED"}}
     r={"timestamp":t.isoformat(),"agent":"Bob","phase":"report","status":"failed","result":"Request has empty input."}
@@ -179,8 +198,9 @@ def main():
     except Exception as e:
         issues["report_telemetry"]="Telemetria report non leggibile: "+type(e).__name__
         issues.update({key:value for key,value in previous.items() if key.startswith(PREFIX)})
-    new,recovered,repeat=notification_delta(issues,previous,stamp(old.get("last_sent")),t)
-    print(json.dumps({"utc":t.isoformat(),"issues":issues,"new":sorted(new),"recovered":sorted(recovered),
+    critical,first_seen=critical_issues(issues,old,t)
+    new,recovered,repeat=notification_delta(critical,previous,stamp(old.get("last_sent")),t)
+    print(json.dumps({"utc":t.isoformat(),"issues":issues,"critical":critical,"new":sorted(new),"recovered":sorted(recovered),
                       "wp_fail":wp_fail,"report_coverage":report_coverage,
                       "report_alerts_new":sum(key.startswith(PREFIX) for key in new),
                       "report_alerts_resolved":sum(key.startswith(PREFIX) for key in recovered)},
@@ -188,17 +208,18 @@ def main():
     if args.preview:return
     source_events={key:event for key,event in source_events.items() if PREFIX+key in issues or PREFIX+key in previous}
     data={**old,"wp_fail":wp_fail,"checked_at":t.isoformat(),"observed":issues,
-          "report_source_events":source_events}
-    if new or recovered or repeat:
-        subject="OWTV - ALERT operativo" if issues else "OWTV - RIPRISTINO operativo"
+          "critical":critical,"first_seen":first_seen,"report_source_events":source_events,
+          "notified":{key:value for key,value in previous.items() if key in critical}}
+    if new or repeat:
+        subject="OWTV - ALERT operativo"
         body="Controllo watchdog "+t.isoformat()+"\n\n"
-        shown={key:value for key,value in issues.items() if key in new or not key.startswith(PREFIX)}
+        shown={key:value for key,value in critical.items() if key in new or not key.startswith(PREFIX)}
         if shown:body+="Condizioni attive:\n"+"\n".join(f"- {k}: {v}" for k,v in sorted(shown.items()))+"\n"
         if recovered:body+="\nCondizioni rientrate: "+", ".join(sorted(recovered))+"\n"
         body+="\nVerificare VPS, ledger Gemini e log newsroom. Nessuna chiamata AI eseguita dal watchdog."
         save(data) # preserve probe state even if SMTP fails; notified only on success
         send(subject,body)
-        data.update(notified=issues,last_sent=t.isoformat(),
+        data.update(notified=critical,last_sent=t.isoformat(),
                     report_source_events={key:event for key,event in source_events.items() if PREFIX+key in issues})
     save(data)
 if __name__=="__main__":main()

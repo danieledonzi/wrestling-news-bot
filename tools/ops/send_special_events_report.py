@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import sys
@@ -88,7 +89,10 @@ def send_mail(subject: str, body: str) -> None:
         smtp.send_message(msg)
 
 
-def main() -> int:
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="Special event calendar diagnostic report")
+    parser.add_argument("--collect-only", action="store_true", help="Run schedule and registry dry-run without sending email")
+    args = parser.parse_args(argv)
     REPORT_DIR.mkdir(parents=True, exist_ok=True)
 
     schedule_out = run_cmd([
@@ -132,8 +136,11 @@ def main() -> int:
     ])
 
     print(body)
-    send_mail(subject, body)
-    print("[SPECIAL EVENTS MAIL] sent")
+    if args.collect_only:
+        print("[SPECIAL EVENTS] Collected without email")
+    else:
+        send_mail(subject, body)
+        print("[SPECIAL EVENTS MAIL] sent")
     return 0
 
 
