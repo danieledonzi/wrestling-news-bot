@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Independent OWTV operational watchdog; no AI calls, no production writes."""
-import argparse, collections, datetime as dt, json, os, pathlib, shutil, smtplib, ssl, subprocess, sys, tempfile, urllib.request
+import argparse, collections, datetime as dt, json, os, pathlib, shutil, smtplib, ssl, subprocess, sys, tempfile, urllib.request, urllib.error
 from email.message import EmailMessage
 ROOT=pathlib.Path("/opt/owtv/wrestling-news-bot")
 STATE=pathlib.Path("/opt/owtv/watchdog_state.json")
@@ -12,6 +12,7 @@ if str(code_root) not in sys.path:
     sys.path.insert(0, str(code_root))
 from modules.report_assurance import (
     PREFIX, alert_text, closed_report_keys, coverage, notification_delta, retained_report_issues,
+    verify_public_coverage, apply_public_checks, update_coverage_ledger, weekly_coverage_summary,
 )
 def now(): return dt.datetime.now(UTC)
 def stamp(v):
@@ -89,6 +90,19 @@ def probe(url):
         with urllib.request.urlopen(req,timeout=12) as res:
             return 200<=res.status<400
     except Exception:return False
+def public_report_post(post_id):
+    # Fixed trusted host: never fetch a URL supplied by an article/registry.
+    url=f"https://news.openwrestlingtv.com/wp-json/wp/v2/posts/{int(post_id)}?_fields=id,status,title,content"
+    try:
+        req=urllib.request.Request(url,headers={"User-Agent":"OWTV-Report-Assurance/2.0"})
+        with urllib.request.urlopen(req,timeout=5) as res:
+            data=json.loads(res.read(2*1024*1024))
+            return ("ok",data) if data.get("id")==int(post_id) else ("unavailable",{})
+    except urllib.error.HTTPError as exc:
+        return ("missing",{}) if exc.code in (404,410) else ("unavailable",{})
+    except (OSError,ValueError,TypeError):
+        return "unavailable",{}
+
 def config():
     result={}
     for line in CONFIG.read_text().splitlines():
@@ -167,6 +181,7 @@ def main():
     except Exception:issues["massy_telemetry"]="Board Massy non leggibile"
     previous=old.get("notified",{})
     report_coverage={}
+    public_checks={}
     source_events=dict(old.get("report_source_events") or {})
     try:
         newsroom=ROOT/"state/newsroom"
@@ -188,20 +203,33 @@ def main():
         if active:
             report_coverage=coverage(expected,pending,history,publications,latest,calendar,t,
                 infrastructure=bool(issues.keys() & {"stale_cycle","service","wordpress","feeds","timer"}))
+            public_checks=verify_public_coverage(report_coverage,history,publications,public_report_post,old.get("report_public_checks"))
+            report_coverage=apply_public_checks(report_coverage,public_checks,t)
             issues.update({PREFIX+key:alert_text(key,row)
                            for key,row in report_coverage.items() if row["alert"]})
         # A report dropping out of a bounded snapshot is not a resolution.
         source_events.update({key:row["event_key"] for key,row in report_coverage.items()
                               if key.startswith("source:") and row["alert"] and row.get("event_key")})
         closed=closed_report_keys(history,publications,expected,pending,calendar,source_events)
+        closed.difference_update(key for key, check in public_checks.items() if check.get("status") != "verified")
         issues.update(retained_report_issues(previous,report_coverage,closed))
+        for key,row in report_coverage.items():
+            prior_issue=previous.get(PREFIX+key)
+            check=public_checks.get(key)
+            if (prior_issue and "report pubblico non verificato" in prior_issue
+                    and row.get("status") != "evento escluso o cancellato"
+                    and (not check or check.get("status") not in {"verified","public_identity_only"})):
+                issues.setdefault(PREFIX+key,prior_issue)
     except Exception as e:
         issues["report_telemetry"]="Telemetria report non leggibile: "+type(e).__name__
         issues.update({key:value for key,value in previous.items() if key.startswith(PREFIX)})
+    coverage_ledger=update_coverage_ledger(old.get("report_coverage_ledger"),report_coverage,t)
+    weekly_coverage=weekly_coverage_summary(coverage_ledger,t)
     critical,first_seen=critical_issues(issues,old,t)
     new,recovered,repeat=notification_delta(critical,previous,stamp(old.get("last_sent")),t)
     print(json.dumps({"utc":t.isoformat(),"issues":issues,"critical":critical,"new":sorted(new),"recovered":sorted(recovered),
                       "wp_fail":wp_fail,"report_coverage":report_coverage,
+                      "report_public_checks":public_checks,"weekly_coverage":weekly_coverage,
                       "report_alerts_new":sum(key.startswith(PREFIX) for key in new),
                       "report_alerts_resolved":sum(key.startswith(PREFIX) for key in recovered)},
                      ensure_ascii=False),flush=True)
@@ -209,6 +237,8 @@ def main():
     source_events={key:event for key,event in source_events.items() if PREFIX+key in issues or PREFIX+key in previous}
     data={**old,"wp_fail":wp_fail,"checked_at":t.isoformat(),"observed":issues,
           "critical":critical,"first_seen":first_seen,"report_source_events":source_events,
+          "report_public_checks":public_checks,"report_coverage":report_coverage,
+          "report_coverage_ledger":coverage_ledger,"weekly_coverage":weekly_coverage,
           "notified":{key:value for key,value in previous.items() if key in critical}}
     if new or repeat:
         subject="OWTV - ALERT operativo"

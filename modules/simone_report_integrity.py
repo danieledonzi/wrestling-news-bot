@@ -6,7 +6,7 @@ import json
 import re
 import subprocess
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Iterable
@@ -34,6 +34,7 @@ LEGACY_REPORT_SOURCE_POLICY = "ringside_until_0830_wrestleview_v1"
 REFRESH_INTERVAL = timedelta(hours=20)
 REFRESH_TIMEOUT_SECONDS = 75
 ARTIFACT_CLOCK_SKEW = timedelta(minutes=10)
+ECA_CALENDAR_VERSION = "eca-calendar-v1"
 
 
 def _load(path: Path, default: Any) -> Any:
@@ -199,6 +200,16 @@ def _proposal_event(row: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
     promotion = str(row.get("promotion") or "").upper()
     dates = sorted(set(str(x) for x in (row.get("dates") or []) if re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(x))))
     name = str(row.get("event_name") or "").strip()
+    if not dates:
+        return None, "missing_concrete_date"
+    try:
+        if len({date.fromisoformat(d).year for d in dates}) != 1:
+            return None, "ambiguous_or_mixed_year"
+    except ValueError:
+        return None, "invalid_calendar_date"
+    explicit = set(re.findall(r"\b20\d{2}\b", str(row.get("raw_date") or "")))
+    if explicit and explicit != {d[:4] for d in dates}:
+        return None, "date_year_conflict"
     if promotion not in TRUSTED_PROMOTIONS:
         return None, "excluded_promotion" if promotion else "missing_promotion"
     if not dates:
@@ -209,11 +220,84 @@ def _proposal_event(row: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
     return {"key": key, "promotion": promotion, "brand": row.get("brand") or promotion, "event_name": name, "aliases": sorted(set([name, f"{promotion} {name}"] + list(row.get("aliases") or []))), "status": "confirmed", "coverage_policy": "multi_night_report_and_post_event_freeze" if len(dates) > 1 else "report_and_post_event_freeze", "category_hint": "World" if promotion == "AAA" else promotion, **({"replaces_weekly_report_ids": ["aaa_on_fox"], "timezone": "America/Mexico_City"} if promotion == "AAA" else {}), "nights": _nights(key, dates, promotion, name), "venue": row.get("venue"), "location": row.get("location"), "source": row.get("source") or "trusted_structured_schedule", "last_verified_at_utc": datetime.now(timezone.utc).isoformat()}, "trusted_dated_event"
 
 
-def build_effective_registry(seed: dict[str, Any], proposals: Iterable[dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]]:
+def _event_year(event):
+    match = re.search(r"_(20\d{2})$", str(event.get("key") or ""))
+    if match:
+        return match.group(1)
+    years = {str(n.get("date_local") or "")[:4] for n in event.get("nights", []) if n.get("date_local")}
+    return next(iter(years)) if len(years) == 1 else None
+
+
+def _night_dates(event):
+    return {n["date_local"]: n for n in event.get("nights", [])
+            if isinstance(n, dict) and n.get("date_local")}
+
+
+def _merge_calendar_nights(target, candidate):
+    """Retain identities, curated dates and embargoes. Source omission is not cancellation."""
+    old, new = _night_dates(target), _night_dates(candidate)
+    if not old:
+        target["nights"] = _nights(target["key"], sorted(new), target["promotion"], target["event_name"])
+        return "confirmed_new_dates"
+    if set(new) <= set(old):
+        return "confirmed_or_partial_retained"
+    # Add only a corroborated, contiguous extension of a known programme.
+    # An unrelated date (including a reschedule) needs explicit owner evidence.
+    union = sorted(set(old) | set(new))
+    if not set(old) & set(new) or union[0] != min(old):
+        return "calendar_date_conflict_retained"
+    if any((date.fromisoformat(b)-date.fromisoformat(a)).days > 7 for a,b in zip(union, union[1:])):
+        return "calendar_date_conflict_retained"
+    # A newly inserted night would renumber an existing obligation.
+    if union[:len(old)] != sorted(old):
+        return "calendar_date_conflict_retained"
+    for i, day in enumerate(union, 1):
+        if day in old:
+            continue
+        row = _nights(target["key"], union, target["promotion"], target["event_name"])[i-1]
+        if any(n.get("night_key") == row["night_key"] for n in target.get("nights", [])):
+            return "calendar_date_conflict_retained"
+    for i, day in enumerate(union, 1):
+        if day not in old:
+            target.setdefault("nights", []).append(_nights(
+                target["key"], union, target["promotion"], target["event_name"])[i-1])
+        else:
+            night = old[day]
+            night["night_number"] = i
+            if night.get("label") == "Main show":
+                night["label"] = f"Night {i}"
+            night["aliases"] = sorted(set(night.get("aliases", []) + [
+                f"{target['event_name']} Night {i}", f"{target['promotion']} {target['event_name']} Night {i}"]))
+    target["coverage_policy"] = "multi_night_report_and_post_event_freeze"
+    return "new_night_preserved_identity"
+
+
+def build_effective_registry(seed: dict[str, Any], proposals: Iterable[dict[str, Any]], *, prior=None) -> tuple[dict[str, Any], dict[str, Any]]:
     effective = copy.deepcopy(seed)
     events = effective.setdefault("events", [])
     by_key = {str(e.get("key")): e for e in events if isinstance(e, dict)}
-    diagnostics: dict[str, Any] = {"accepted": [], "skipped": [], "ambiguous": []}
+    diagnostics: dict[str, Any] = {"accepted": [], "skipped": [], "ambiguous": [], "retained": []}
+    # Only import previous runtime dates that were validated under ECA. Legacy
+    # snapshots may contain precisely the wrong-year defects being migrated.
+    if isinstance(prior, dict) and prior.get("eca_calendar_version") == ECA_CALENDAR_VERSION:
+        for old in prior.get("events", []):
+            if not isinstance(old, dict) or not old.get("key") or old.get("status") not in {"confirmed", "active"}:
+                continue
+            current = by_key.get(old["key"])
+            if current is None:
+                saved = copy.deepcopy(old)
+                events.append(saved); by_key[old["key"]] = saved
+            elif current.get("status") not in SUSPENDED_EVENT_STATUSES and (
+                    current.get("status") == "expected" or
+                    set(_night_dates(current)) <= set(_night_dates(old))):
+                # Curated changes and individual night flags win.
+                old_nights = copy.deepcopy(old.get("nights", []))
+                curated = _night_dates(current)
+                current["nights"] = [{**n, **curated.get(n.get("date_local"), {})} for n in old_nights]
+                current["status"] = "confirmed"
+            else:
+                continue
+            diagnostics["retained"].append({"key": old["key"], "reason": "prior_confirmed_obligation"})
     for row in proposals:
         event, reason = _proposal_event(row)
         if event is None:
@@ -221,21 +305,39 @@ def build_effective_registry(seed: dict[str, Any], proposals: Iterable[dict[str,
             continue
         exact = by_key.get(event["key"])
         aliases = {_slug(str(event.get("event_name") or "")), *(_slug(str(a)) for a in event.get("aliases", []))}
-        possible = [e for e in events if isinstance(e, dict) and str(e.get("promotion") or "").upper() == event["promotion"] and _slug(str(e.get("event_name") or "")) in aliases]
+        possible = [e for e in events if isinstance(e, dict) and str(e.get("promotion") or "").upper() == event["promotion"]
+                    and _event_year(e) == _event_year(event) and bool(aliases & {_slug(str(e.get("event_name") or "")), *(_slug(str(a)) for a in e.get("aliases", []))})]
         if exact is None and len(possible) > 1:
             diagnostics["ambiguous"].append({"event_name": event["event_name"], "matches": [e.get("key") for e in possible]})
             continue
         target = exact or (possible[0] if possible else None)
         if target is None:
+            event["calendar_evidence"] = [{"source_url": row.get("source_url"), "raw_date": row.get("raw_date"),
+                                          "date_evidence": row.get("date_evidence", []), "dates": sorted(_night_dates(event))}]
             events.append(event); by_key[event["key"]] = event
         elif str(target.get("status") or "").lower() in SUSPENDED_EVENT_STATUSES:
             diagnostics["skipped"].append({"key": target.get("key"), "reason": "curated_event_suspended"})
             continue
+        elif any(word in str(target.get("coverage_policy") or "").lower() for word in ("skip", "exclude", "disabled", "manual_only", "no_report")):
+            diagnostics["skipped"].append({"key": target.get("key"), "reason": "curated_coverage_excluded"})
+            continue
         else:
-            # Never delete curated fields; runtime confirmation/date information may advance them.
-            target.update({k: v for k, v in event.items() if v is not None and k in {"status", "nights", "venue", "location", "source", "last_verified_at_utc"}})
+            reason = _merge_calendar_nights(target, event)
+            if reason == "calendar_date_conflict_retained":
+                diagnostics["ambiguous"].append({"key": target.get("key"), "reason": reason,
+                                                  "retained_dates": sorted(_night_dates(target)), "candidate_dates": sorted(_night_dates(event))})
+                continue
+            target["status"] = "confirmed"
+            if target.get("coverage_policy") == "await_manual_confirmation":
+                target["coverage_policy"] = event["coverage_policy"]
             target["aliases"] = sorted(set(list(target.get("aliases") or []) + list(event["aliases"])))
+            evidence = {"source_url": row.get("source_url"), "raw_date": row.get("raw_date"),
+                        "date_evidence": row.get("date_evidence", []), "dates": sorted(_night_dates(event))}
+            if evidence not in target.setdefault("calendar_evidence", []):
+                target["calendar_evidence"].append(evidence)
+            target["last_verified_at_utc"] = event["last_verified_at_utc"]
         diagnostics["accepted"].append({"key": (target or event).get("key"), "reason": reason})
+    effective["eca_calendar_version"] = ECA_CALENDAR_VERSION
     return effective, diagnostics
 
 
@@ -309,7 +411,10 @@ def load_effective_registry(now: datetime | None = None) -> tuple[dict[str, Any]
         age = now - datetime.fromisoformat(refreshed.replace("Z", "+00:00"))
     except Exception:
         age = REFRESH_INTERVAL + timedelta(seconds=1)
-    if isinstance(prior, dict) and prior.get("events") and age < REFRESH_INTERVAL:
+    legacy_runtime_dates = (prior.get("eca_calendar_version") != ECA_CALENDAR_VERSION and any(
+        isinstance(e, dict) and e.get("source") in {"trusted_structured_schedule", "wikipedia_schedule_auto_applied"}
+        for e in prior.get("events", []))) if isinstance(prior, dict) else False
+    if isinstance(prior, dict) and prior.get("events") and age < REFRESH_INTERVAL and not legacy_runtime_dates:
         # A fresh runtime cache can predate newly curated static metadata (for example
         # an event timezone). Rehydrate only missing non-runtime fields from the seed
         # so cached schedule/state remains authoritative while new curated metadata is
@@ -344,7 +449,8 @@ def load_effective_registry(now: datetime | None = None) -> tuple[dict[str, Any]
     artifact_generated_at: datetime | None = None
     refresh_status = "refresh_used_existing_fresh_artifact"
     newest_artifact, newest_generated_at = _newest_valid_artifact(files, now)
-    if newest_artifact is not None and newest_generated_at is not None and timedelta(0) <= now - newest_generated_at < REFRESH_INTERVAL:
+    if (newest_artifact is not None and newest_generated_at is not None and timedelta(0) <= now - newest_generated_at < REFRESH_INTERVAL
+            and _load(newest_artifact, {}).get("schema_version") != "v94_wikipedia_schedule_layer_2_3"):
         artifact, artifact_generated_at = newest_artifact, newest_generated_at
     else:
         try:
@@ -360,8 +466,8 @@ def load_effective_registry(now: datetime | None = None) -> tuple[dict[str, Any]
     if artifact:
         raw = _load(artifact, {})
         proposals = raw.get("events") or raw.get("proposals") or raw.get("schedule") or []
-        if isinstance(proposals, list):
-            effective, diag = build_effective_registry(seed, [x for x in proposals if isinstance(x, dict)])
+        if isinstance(proposals, list) and (proposals or not isinstance(prior, dict) or not prior.get("events")):
+            effective, diag = build_effective_registry(seed, [x for x in proposals if isinstance(x, dict)], prior=prior)
             effective["refreshed_at_utc"] = now.isoformat()
             effective["artifact_generated_at_utc"] = artifact_generated_at.isoformat() if artifact_generated_at else None
             effective["runtime_diagnostics"] = diag

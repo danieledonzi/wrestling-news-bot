@@ -137,13 +137,13 @@ def _explicit_dates(evidence, reference, events, reserved_day):
     return current
 
 
-def _numbered_night_matches(name, night_key):
+def _numbered_night_matches(name, night_key, number=None):
     numbered = MULTI_NIGHT.search(name)
     if not numbered:
         return True
     label = numbered[0].split()[-1].lower()
     ordinal = {"one": "1", "two": "2", "three": "3"}.get(label, label)
-    return str(night_key).endswith("_night_" + ordinal)
+    return str(number) == ordinal if number is not None else str(night_key).endswith("_night_" + ordinal)
 
 
 def _other_numbered_nights(nights, reserved_night, reserved_date):
@@ -287,7 +287,7 @@ def evaluate_candidate(candidate, registry, reference, weekly_reports, *, reserv
         same_date = [night for night in nights if night.get("date_local") == row["date"]]
         if len(same_date) == 1 and same_date[0].get("enabled", True) and same_date[0].get("night_key"):
             night_key = same_date[0]["night_key"]
-            if not _numbered_night_matches(name, night_key):
+            if not _numbered_night_matches(name, night_key, same_date[0].get("night_number")):
                 return {**row, "decision": "calendar_date_conflict"}
             return {**row, "night_key": night_key,
                     "decision": "calendar_confirmed" if status in CONFIRMED else "editorial_date"}

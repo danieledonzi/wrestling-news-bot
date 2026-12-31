@@ -116,17 +116,35 @@ def safe_iso(y:int,m:int,d:int) -> str | None:
     except ValueError: return None
 
 
-def parse_date_cell(text: str, year: int) -> list[str]:
-    text=clean(text).replace(","," | ")
-    out=[]
+def parse_date_cell(text: str, year: int | None) -> list[str]:
+    """Parse explicit calendar years before inherited table context.
+
+    Ambiguous/mixed-year cells require review, rather than inventing a date.
+    A range is a list of nights (not merely the two endpoints).
+    """
+    text = clean(text).replace("–", "-").replace("—", "-")
+    explicit = {int(y) for y in re.findall(r"\b20\d{2}\b", text)}
+    if len(explicit) > 1:
+        return []
+    resolved = next(iter(explicit), year)
+    if resolved is None:
+        return []
+    out = []
     for m in MRANGE_RE.finditer(text):
-        mm=MONTHS[m.group(1).lower()]
-        for day in (int(m.group(2)), int(m.group(3))):
-            iso=safe_iso(year,mm,day)
-            if iso: out.append(iso)
+        mm = MONTHS[m.group(1).lower()]
+        first, last = int(m.group(2)), int(m.group(3))
+        if last < first or last-first > 6:
+            return []
+        for day in range(first, last+1):
+            iso = safe_iso(resolved, mm, day)
+            if not iso:
+                return []
+            out.append(iso)
     for m in MDAY_RE.finditer(text):
-        iso=safe_iso(year, MONTHS[m.group(1).lower()], int(m.group(2)))
-        if iso: out.append(iso)
+        iso = safe_iso(resolved, MONTHS[m.group(1).lower()], int(m.group(2)))
+        if not iso:
+            return []
+        out.append(iso)
     return sorted(set(out))
 
 
@@ -144,23 +162,24 @@ def infer_brand(source_key: str, default: str, event_name: str, row_text: str) -
 def aggregate(events:list[dict[str,Any]]) -> list[dict[str,Any]]:
     merged={}
     for ev in events:
-        key=(ev["source_key"],ev["promotion"],ev["brand"],ev["event_name"],ev.get("venue",""),ev.get("location",""))
+        key=(ev["source_key"],ev["promotion"],ev["brand"],ev["event_name"],ev.get("venue",""),ev.get("location",""), ev["dates"][0][:4])
         if key not in merged: merged[key]=ev
         else:
             merged[key]["dates"]=sorted(set(merged[key]["dates"])|set(ev["dates"]))
+            merged[key]["date_evidence"] = merged[key].get("date_evidence", []) + ev.get("date_evidence", [])
             if ev.get("notes") and ev["notes"] not in merged[key].get("notes",""):
                 merged[key]["notes"]=(merged[key].get("notes","")+" | "+ev["notes"]).strip(" |")
     return list(merged.values())
 
 
-def parse_table(table: str, source: dict[str, Any]) -> list[dict[str,Any]]:
+def parse_table(table: str, source: dict[str, Any], *, heading_year: int | None = None) -> list[dict[str,Any]]:
     headers=parse_headers(table)
     if not headers:
         if source["key"]=="tna_wikipedia_schedule": headers=["date","event","venue","location","main event","notes"]
         elif source["key"]=="aew_wikipedia_schedule": headers=["event","date","location","venue","main event","notes"]
         elif source["key"]=="roh_wikipedia_schedule": headers=["date","event","venue","location","main event","notes","ref"]
         else: return []
-    idx={h:i for i,h in enumerate(headers)}; current_year=datetime.now(timezone.utc).year
+    idx={h:i for i,h in enumerate(headers)}; current_year=heading_year
     raw=[]; last=None
     for row in split_rows(table):
         cells=split_cells(row)
@@ -172,6 +191,7 @@ def parse_table(table: str, source: dict[str, Any]) -> list[dict[str,Any]]:
         date_cell=cells[di] if di < len(cells) else ""; event_cell=cells[ei] if ei < len(cells) else ""
         dates=parse_date_cell(date_cell,current_year)
         if not dates: continue
+        year_basis = "explicit_cell" if re.search(r"\b20\d{2}\b", date_cell) else "year_heading"
         if event_cell:
             name=clean(event_cell)
             venue=cells[idx["venue"]] if "venue" in idx and idx["venue"] < len(cells) else ""
@@ -182,11 +202,13 @@ def parse_table(table: str, source: dict[str, Any]) -> list[dict[str,Any]]:
             name=last["event_name"]; venue=last.get("venue",""); location=last.get("location",""); notes=last.get("notes","")
         else: continue
         low=name.lower()
+        if low in {"tba", "tbd", "unknown", "to be announced", "to be determined"}:
+            continue
         if source["key"]=="aaa_wikipedia_schedule":
             if "," in name and not any(x in low for x in ["triplemania","triplemania","verano","guerra","rey de reyes"]): continue
             if name == location: continue
         brand=infer_brand(source["key"], source["brand"], name, " ".join(cells))
-        raw.append({"source_key":source["key"],"source_url":source["url"],"promotion":source["promotion"],"brand":brand,"event_name":name,"dates":dates,"venue":venue,"location":location,"notes":notes,"raw_date":date_cell})
+        raw.append({"source_key":source["key"],"source_url":source["url"],"promotion":source["promotion"],"brand":brand,"event_name":name,"dates":dates,"venue":venue,"location":location,"notes":notes,"raw_date":date_cell,"date_evidence":[{"raw_date":date_cell,"dates":dates,"year_basis":year_basis,"year":int(dates[0][:4])}]})
     return aggregate(raw)
 
 
@@ -199,7 +221,7 @@ def score(ev:dict[str,Any], reg:dict[str,Any]) -> int:
 
 
 def compare(ev:dict[str,Any], registry:dict[str,Any]) -> dict[str,Any]:
-    ranked=sorted(((score(ev,r),r) for r in registry.get("events",[])), key=lambda x:x[0], reverse=True)
+    ranked=sorted(((score(ev,r),r) for r in registry.get("events",[]) if r.get("promotion")==ev.get("promotion") and str(r.get("key","")).endswith("_"+ev["dates"][0][:4])), key=lambda x:x[0], reverse=True)
     best_score,best=(ranked[0] if ranked else (0,{}))
     if best_score < 60: best={}
     reg_dates=[n.get("date_local") for n in best.get("nights",[]) if n.get("date_local")] if best else []
@@ -221,10 +243,18 @@ def build(registry:dict[str,Any]) -> dict[str,Any]:
         if not fetched["ok"]: continue
         section=find_section(fetched["text"], source["sections"])
         if not section: continue
+        offset = 0
         for table in extract_tables(section):
-            for ev in parse_table(table, source):
+            start = section.index(table, offset)
+            offset = start + len(table)
+            # Structural year headings are authoritative; HTML id attributes
+            # such as Upcoming_events_2026 may be stale despite a 2027 heading.
+            headings = [h for h in HEADING_RE.finditer(section[:start])
+                        if re.fullmatch(r"20\d{2}", clean(h.group(2)))]
+            heading_year = int(clean(headings[-1].group(2))) if headings else None
+            for ev in parse_table(table, source, heading_year=heading_year):
                 ev["registry_comparison"]=compare(ev,registry); events.append(ev)
-    return {"schema_version":"v94_wikipedia_schedule_layer_2_3","generated_at_utc":datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),"source_results":source_results,"events":events}
+    return {"schema_version":"v94_wikipedia_schedule_layer_2_4_eca","generated_at_utc":datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),"source_results":source_results,"events":events}
 
 
 def render(payload:dict[str,Any]) -> str:

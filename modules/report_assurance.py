@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from datetime import date, datetime, time, timedelta
+import html
+import re
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
@@ -221,9 +223,151 @@ def coverage(snapshot, pending, history, publications, latest, calendar, now, *,
                        else publisher.get("reason") or observed.get("decision")
                        or reserved.get("identity_reason") or outcome),
             "component": component, "action": action,
+            "assurance_deadline": max(check.replace(hour=10), embargo).isoformat(),
             "alert": now >= check.replace(hour=10) and action != "Nessuna" and outcome != "attesa legittima",
         }
     return output
+
+
+def _norm(value):
+    return re.sub(r"[^a-z0-9]+", " ", html.unescape(str(value or "")).lower().replace("’", "").replace("\x27", "")).strip()
+
+
+def _public_identity(row, post):
+    """Verify event/date and report nature in public metadata. Never use a
+    successful HTTP response alone as proof that the right report exists."""
+    title = _norm((post.get("title") or {}).get("rendered"))
+    if post.get("status") != "publish" or not title:
+        return False
+    if not re.search(r"\b(risultati|report|highlights)\b", title):
+        return False
+    if re.search(r"\b(spoiler|preview|pronostici)\b", title):
+        return False
+    event = _norm(row.get("event"))
+    if not event or event not in title:
+        return False
+    try:
+        day = date.fromisoformat(row["date"])
+    except (ValueError, KeyError, TypeError):
+        return False
+    months = ("gennaio","febbraio","marzo","aprile","maggio","giugno",
+              "luglio","agosto","settembre","ottobre","novembre","dicembre")
+    date_pattern = rf"\b0?{day.day}\s+{months[day.month-1]}\s+{day.year}\b"
+    return bool(re.search(date_pattern, title)) and bool(re.sub(
+        r"<[^>]*>", "", (post.get("content") or {}).get("rendered", "")).strip())
+
+
+def verify_public_coverage(rows, history, publications, fetch_post, previous=None, *, limit=8):
+    """Bounded public read. Unknown transport outcome is not evidence of loss.
+    Two consecutive definitive failures are needed before escalation.
+    Never writes WP, never re-elects sources or publishes another report.
+    """
+    previous = previous or {}
+    checks = {}
+    records = {key: value for key, value in history.items() if isinstance(value, dict)}
+    for record in publications.get("items", []):
+        if isinstance(record, dict) and record.get("report_key") and not records.get(record["report_key"], {}).get("wp_post_id"):
+            records[record["report_key"]] = record
+    # Prefer due windows, avoid filling the budget with future or historical rows.
+    candidates = [(key, row) for key, row in rows.items() if row["status"] == "pubblicato"]
+    for key, row in sorted(candidates, key=lambda pair: pair[1]["date"], reverse=True)[:limit]:
+        record = records.get(key, {})
+        post_id = record.get("wp_post_id")
+        if not str(post_id or "").isdigit():
+            checks[key] = {"status": "unverified", "reason": "missing_publication_id", "failures": 0}
+            continue
+        try:
+            status, post = fetch_post(int(post_id))
+        except Exception:
+            status, post = "unavailable", {}
+        completion = record.get("report_completion") or {}
+        certificate = (completion.get("version") == "totem-r01-completion-v1"
+                       and completion.get("report_key") == key and completion.get("date") == row.get("date")
+                       and (not row.get("event_key") or completion.get("event_key") == row.get("event_key")))
+        if status == "ok" and _public_identity(row, post):
+            # Public identity + source-completion contract, not an independent
+            # word-by-word verification of all match outcomes.
+            checks[key] = {"status": "verified" if certificate else "public_identity_only",
+                           "wp_post_id": int(post_id), "published_at": record.get("published_at"), "failures": 0}
+        elif status == "missing" or status == "ok":
+            prior = previous.get(key) or {}
+            failures = (int(prior.get("failures", 0)) if prior.get("wp_post_id") == int(post_id) else 0)+1
+            checks[key] = {"status": "mismatch", "reason": "missing_public_post" if status == "missing" else "public_identity_mismatch",
+                           "wp_post_id": int(post_id), "failures": failures}
+        else:
+            checks[key] = {"status": "unverified", "reason": "public_probe_unavailable",
+                           "wp_post_id": int(post_id), "failures": 0}
+    return checks
+
+
+def apply_public_checks(rows, checks, now=None):
+    for key, row in rows.items():
+        if row.get("status") != "pubblicato":
+            continue
+        check = checks.get(key, {"status": "unverified", "reason": "probe_budget_or_no_record"})
+        row["public_verification"] = check
+        if now is not None and row.get("assurance_deadline"):
+            try:
+                if now < datetime.fromisoformat(row["assurance_deadline"]):
+                    continue
+            except (TypeError, ValueError):
+                continue
+        if check["status"] == "mismatch" and check.get("failures", 0) >= 2:
+            row.update(status="report pubblico non verificato", component="Report Assurance",
+                       action="Verificare il post e la copertura; non ripubblicare automaticamente",
+                       reason=check["reason"], alert=True)
+    return rows
+
+
+def update_coverage_ledger(previous, rows, now):
+    """Persistent event-night observations, not a reconstruction of past events."""
+    ledger = dict(previous or {})
+    for key, row in rows.items():
+        if not key.startswith("special_event_") or not row.get("assurance_deadline"):
+            continue
+        old = ledger.get(key, {})
+        ledger[key] = {**old, **{field: row.get(field) for field in
+                        ("event", "event_key", "date", "status", "assurance_deadline")},
+                       "first_seen": old.get("first_seen") or now.isoformat(),
+                       "last_seen": now.isoformat(),
+                       "public_verification": row.get("public_verification") or old.get("public_verification")}
+    return ledger
+
+
+def weekly_coverage_summary(ledger, now):
+    start = now.astimezone(ROME).date()-timedelta(days=7)
+    end = now.astimezone(ROME).date()
+    totals = {"due":0,"verified":0,"public_identity_only":0,"missing_or_partial":0,
+              "unverified":0,"late":0,"timeliness_unknown":0,"excluded":0}
+    for row in ledger.values():
+        try:
+            event_day = date.fromisoformat(row["date"])
+            deadline = datetime.fromisoformat(row["assurance_deadline"])
+            if not start <= event_day < end or deadline > now:
+                continue
+        except (ValueError,TypeError,KeyError):
+            continue
+        if row.get("status") == "evento escluso o cancellato":
+            totals["excluded"] += 1
+            continue
+        totals["due"] += 1
+        check = row.get("public_verification") or {}
+        if row.get("status") == "pubblicato" and check.get("status") == "verified":
+            totals["verified"] += 1
+            try:
+                published = datetime.fromisoformat(check["published_at"].replace("Z","+00:00"))
+                if published.tzinfo is None:
+                    raise ValueError("timezone missing")
+                totals["late"] += int(published > deadline)
+            except (ValueError,TypeError,KeyError,AttributeError):
+                totals["timeliness_unknown"] += 1
+        elif row.get("status") == "pubblicato":
+            totals["public_identity_only" if check.get("status") == "public_identity_only" else "unverified"] += 1
+        else:
+            totals["missing_or_partial"] += 1
+    return {"window_start":start.isoformat(),"window_end_exclusive":end.isoformat(),
+            "observed_obligations_only":True, **totals,
+            "verified_rate":totals["verified"]/totals["due"] if totals["due"] else None}
 
 
 def alert_text(key, row):
