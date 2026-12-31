@@ -26,7 +26,20 @@ def coverage_summary():
     try:
         calendar = json.loads((state / "special_events_effective.json").read_text(encoding="utf-8"))
         snapshot = json.loads((state / "simone_expected_events_latest.json").read_text(encoding="utf-8"))
-        return calendar_report_lines(calendar, snapshot)
+        lines = calendar_report_lines(calendar, snapshot)
+        try:
+            watchdog = json.loads((REPO_DIR.parent / "watchdog_state.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            watchdog = {}
+        weekly = watchdog.get("weekly_coverage") or {}
+        if weekly:
+            lines += ["", "== Copertura eventi ECA (solo obblighi osservati) ==",
+                      f"Periodo {weekly.get('window_start')} – {weekly.get('window_end_exclusive')} escluso",
+                      f"Scaduti {weekly.get('due')} | Verificati {weekly.get('verified')} | "
+                      f"Parziali/mancanti {weekly.get('missing_or_partial')} | "
+                      f"Identità pubblica senza attestazione completezza {weekly.get('public_identity_only')} | "
+                      f"Non verificati {weekly.get('unverified')} | Ritardi {weekly.get('late')}"]
+        return lines
     except (OSError, ValueError):
         return ["Copertura newsroom temporaneamente non disponibile."]
 
